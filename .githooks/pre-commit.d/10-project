@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Check indexed content so partial staging cannot hide a formatting or lint failure.
+# Check indexed content once so partial staging cannot hide formatting, lint,
+# or shell-script failures without extracting the index twice.
 set -euo pipefail
 # shellcheck source=.githooks/lib/helpers.sh
 . "${HOOK_HELPERS:?run through the repository pre-commit hook}"
 readonly check_timeout=60
+readonly shell_pathspecs=('.githooks/*.d/*' 'scripts/setup-hooks' 'scripts/check' 'scripts/lint-sh')
 root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/hex-voice-staged.XXXXXX")
 cleanup() {
@@ -19,10 +21,18 @@ if grep -q '^120000 ' "$scratch/index-modes"; then
 	printf 'Staged verification refuses symlinks.\n' >&2
 	exit 1
 fi
-staged_git checkout-index --all --prefix="$scratch/"
+staged_git checkout-index --all --prefix="$scratch/tree/"
 [[ -x "$root/node_modules/.bin/biome" ]] || {
 	printf 'Missing local Biome; run npm ci --ignore-scripts.\n' >&2
 	exit 1
 }
 # The scratch copy has no .git, so VCS ignore handling is off and biome.json excludes are used.
-run_step 'staged format and lint' "$check_timeout" "$root/node_modules/.bin/biome" check --vcs-enabled=false --error-on-warnings --config-path="$scratch/biome.json" "$scratch"
+run_step 'staged format and lint' "$check_timeout" "$root/node_modules/.bin/biome" check --vcs-enabled=false --error-on-warnings --config-path="$scratch/tree/biome.json" "$scratch/tree"
+
+staged_shell=$(staged_git diff --cached --name-only --diff-filter=ACMR -- "${shell_pathspecs[@]}") || exit 1
+if [[ -n "$staged_shell" ]]; then
+	(
+		cd "$scratch/tree"
+		run_step 'staged shell lint and format' "$check_timeout" bash scripts/lint-sh
+	)
+fi

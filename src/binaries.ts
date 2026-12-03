@@ -1,8 +1,8 @@
 /**
  * Executable discovery and validation for the local `hex` and `ffmpeg` binaries.
  *
- * Fails closed on relative override paths, directories, or non-executable files
- * so subprocess spawns never rely on shell resolution or ambiguous PATH state.
+ * Centralizes override path validation so both BB settings schemas and runtime
+ * resolution fail closed with identical rules before spawning subprocesses.
  */
 
 import { constants as fsConstants } from "node:fs";
@@ -10,10 +10,12 @@ import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import {
+  CONTROL_CHAR_PATTERN,
   DEFAULT_FFMPEG_CANDIDATES,
   DEFAULT_HEX_CANDIDATES,
   FFMPEG_COMMAND_NAME,
   HEX_COMMAND_NAME,
+  MAX_SETTING_PATH_LENGTH,
 } from "./constants.ts";
 import { HexVoiceError } from "./errors.ts";
 
@@ -23,6 +25,22 @@ export interface ResolveExecutableOptions {
   readonly fallbackPaths: readonly string[];
   readonly label: string;
   readonly envPath?: string;
+}
+
+/**
+ * Validates an optional binary override path string: empty means auto-detect;
+ * non-empty must stay within length bounds, contain no control characters, and
+ * be an absolute path.
+ */
+export function isValidExecutableOverridePath(value: string): boolean {
+  if (value.length > MAX_SETTING_PATH_LENGTH) {
+    return false;
+  }
+  if (CONTROL_CHAR_PATTERN.test(value)) {
+    return false;
+  }
+  const trimmed = value.trim();
+  return trimmed.length === 0 || isAbsolute(trimmed);
 }
 
 /**
@@ -46,7 +64,7 @@ export async function isExecutableFile(
 
 /**
  * Builds the ordered list of candidate executable paths from known macOS/Unix
- * install locations followed by entries from `PATH`.
+ * install locations followed by absolute entries from `PATH`.
  */
 function collectProbePaths(
   commandName: string,
@@ -82,14 +100,14 @@ function collectProbePaths(
 export async function resolveExecutable(
   options: ResolveExecutableOptions,
 ): Promise<string> {
+  if (!isValidExecutableOverridePath(options.overridePath)) {
+    throw new HexVoiceError(
+      "invalid_setting",
+      `${options.label} path must be an absolute path without control characters`,
+    );
+  }
   const override = options.overridePath.trim();
   if (override.length > 0) {
-    if (override.includes("\0") || !isAbsolute(override)) {
-      throw new HexVoiceError(
-        "invalid_setting",
-        `${options.label} path must be an absolute path to an executable file`,
-      );
-    }
     if (!(await isExecutableFile(override))) {
       throw new HexVoiceError(
         "binary_not_found",

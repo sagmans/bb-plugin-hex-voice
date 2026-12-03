@@ -12,17 +12,17 @@ live in [`SECURITY.md`](SECURITY.md).
 
 | Entry / Module | Owns |
 | --- | --- |
-| `server.ts` | BB plugin factory: settings, `hex` AI service registration, CLI wiring, async prewarm, disposal |
-| `src/constants.ts` | All IDs, binary probe paths, MIME/extension allowlists, byte caps, and timeout budgets |
-| `src/errors.ts` | Typed `HexVoiceError` domain error with preserved cause chains and abort classification |
-| `src/binaries.ts` | Fail-closed executable discovery and override validation for `hex` and `ffmpeg` |
-| `src/hex-settings.ts` | Bounded read-only loader for Hex's `settings.json` transcription defaults |
-| `src/process-stop.ts` | Bounded graceful child teardown (`stdin.end` → `SIGTERM` → `SIGKILL`) |
-| `src/hex-protocol.ts` | Strict Zod validation for ready handshakes, loopback origin, `/health`, `/models`, SSE prepare, `/transcriptions`, and model resolution |
-| `src/hex-client.ts` | Authenticated loopback HTTP client, ready-line reader, and combined abort deadlines |
-| `src/hex-service.ts` | Single-flight daemon lifecycle supervisor, serialized inference queue, crash/cancel recovery |
-| `src/transcode.ts` | Input audio validation, `0o700` temp-file staging for seekable iOS MP4s, bounded `ffmpeg` WAV transcoding |
-| `src/settings.ts` | `bb.settings.define` descriptors and Zod `experimental_schema` validation |
+| `server.ts` | BB plugin factory: settings, `hex` AI service registration, CLI wiring, post-commit `prewarm` background service, disposal |
+| `src/constants.ts` | All IDs, binary probe paths, MIME/extension/demuxer allowlists, byte caps, and timeout budgets |
+| `src/errors.ts` | Typed `HexVoiceError` domain error with preserved cause chains and cancellation classification |
+| `src/binaries.ts` | Fail-closed executable discovery and canonical override path validation for `hex` and `ffmpeg` |
+| `src/hex-settings.ts` | Bounded read-only loader for Hex's `settings.json` transcription defaults (nullable-safe) |
+| `src/process-stop.ts` | Bounded graceful child teardown (`stdin.end` → `SIGTERM` → `SIGKILL`), fast-pathing failed spawns |
+| `src/hex-protocol.ts` | Pure synchronous Zod decoders for ready handshakes, loopback origins (`1..65535`), `/health`, `/models`, SSE events, `/transcriptions`, and model/language resolution |
+| `src/hex-client.ts` | Child-process-free authenticated loopback HTTP client (`redirect: "error"`, end-to-end deadlines across headers, JSON bodies, and incremental SSE streams) |
+| `src/hex-service.ts` | Explicit daemon state machine (`idle \| starting \| ready \| disposed`), tracked teardown set, abortable Metal queue, timeout/cancel/exit recycling |
+| `src/transcode.ts` | Input audio validation, `0o700` temp-file staging for seekable iOS MP4s, protocol/format-whitelisted `ffmpeg` WAV transcoding, awaited teardown before cleanup |
+| `src/settings.ts` | Owned settings types, `bb.settings.define` descriptors, and non-transforming Zod `experimental_schema` validation |
 | `src/cli.ts` | `bb hex-voice` CLI commands (`status`, `models`, `prewarm`) |
 | `skills/hex-voice/SKILL.md` | Agent reference for CLI commands, settings, and voice setup |
 

@@ -1,37 +1,41 @@
 /**
- * Low-level HTTP transport and process-startup handshake helpers for Hex's
- * embedded local API (version 2).
+ * Complete, child-process-free HTTP client for Hex's embedded local API (v2).
  *
- * Keeps network framing, deadline propagation, and stdout handshake parsing
- * separate from daemon lifecycle coordination so each function stays small and
- * independently testable.
+ * Keeps a single operation deadline alive across both HTTP headers and bounded
+ * body / incremental SSE stream consumption, refuses HTTP redirects so local
+ * audio can never leave loopback, and maps every transport failure into typed
+ * `HexVoiceError` values.
  */
 
-import type { ChildProcess } from "node:child_process";
 import {
   HEX_HEALTH_TIMEOUT_MS,
   HEX_MODELS_TIMEOUT_MS,
-  MAX_HEX_HANDSHAKE_LINE_BYTES,
+  HEX_PREPARE_TIMEOUT_MS,
+  HEX_TRANSCRIBE_TIMEOUT_MS,
+  MAX_HEX_RESPONSE_BYTES,
+  WAV_MIME_TYPE,
 } from "./constants.ts";
 import { HexVoiceError } from "./errors.ts";
 import {
   decodeHealthResponse,
   decodeModelsResponse,
+  decodePrepareEvent,
   decodeRemoteError,
+  decodeTranscriptionResponse,
   type HexEndpoint,
   type HexHealth,
   type HexModelInfo,
-  readBoundedJson,
+  type HexTranscriptionResult,
+  parseJsonText,
 } from "./hex-protocol.ts";
 
-export interface ActiveDaemon {
-  readonly binaryPath: string;
-  readonly child: ChildProcess;
-  readonly endpoint: HexEndpoint;
-  readonly lifetime: AbortController;
+interface OperationDeadline {
+  readonly signal: AbortSignal;
+  readonly timedOut: () => boolean;
+  readonly cleanup: () => void;
 }
 
-export interface HexRequestOptions {
+interface HexRequestInit {
   readonly method?: "GET" | "POST";
   readonly contentType?: string;
   readonly body?: ArrayBuffer;
@@ -40,18 +44,14 @@ export interface HexRequestOptions {
 }
 
 /**
- * Combines a daemon lifetime signal, an operation deadline, and an optional
- * caller signal so fetch requests abort cleanly on any termination cause.
+ * Combines daemon lifetime, an operation timeout, and an optional caller abort
+ * signal so both headers and response streams abort on any termination cause.
  */
-export function createOperationSignal(args: {
-  readonly lifetime: AbortSignal;
+function createOperationDeadline(args: {
+  readonly lifetimeSignal: AbortSignal;
   readonly timeoutMs: number;
   readonly callerSignal?: AbortSignal;
-}): {
-  readonly signal: AbortSignal;
-  readonly timedOut: () => boolean;
-  readonly cleanup: () => void;
-} {
+}): OperationDeadline {
   const timeoutController = new AbortController();
   let didTimeout = false;
   const timer = setTimeout(() => {
@@ -65,7 +65,10 @@ export function createOperationSignal(args: {
   }, args.timeoutMs);
   timer.unref();
 
-  const signals: AbortSignal[] = [args.lifetime, timeoutController.signal];
+  const signals: AbortSignal[] = [
+    args.lifetimeSignal,
+    timeoutController.signal,
+  ];
   if (args.callerSignal) {
     signals.push(args.callerSignal);
   }
@@ -77,221 +80,326 @@ export function createOperationSignal(args: {
 }
 
 /**
- * Normalizes a `Uint8Array` view into an exact `ArrayBuffer` slice so `fetch`
- * never transmits unrelated bytes from a shared backing buffer.
+ * Reads UTF-8 chunks from a response body under a strict byte ceiling and live
+ * abort signal, releasing the stream reader lock on every exit path.
+ * Returning `true` from `onChunk` stops reading and cancels the remaining stream.
  */
-export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength
-  ) {
-    return bytes.buffer;
+async function consumeBoundedStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  overflowMessage: string,
+  onChunk: (decodedChunk: string, done: boolean) => boolean,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+
+  const onAbort = (): void => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
   }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
+
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        onChunk(decoder.decode(), true);
+        break;
+      }
+      totalBytes += chunk.value.byteLength;
+      if (totalBytes > MAX_HEX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new HexVoiceError("invalid_response", overflowMessage);
+      }
+      if (onChunk(decoder.decode(chunk.value, { stream: true }), false)) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
 }
 
 /**
- * Reads the single JSON ready line written to stdout by
- * `hex service --embedded`, enforcing both byte and startup time bounds.
+ * Streams a full response body under the byte cap and active abort signal.
  */
-export function readReadyLine(
-  child: ChildProcess,
-  timeoutMs: number,
-  callerSignal?: AbortSignal,
+async function readBoundedText(
+  response: Response,
+  signal: AbortSignal,
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const stdout = child.stdout;
-    if (!stdout) {
-      reject(
-        new HexVoiceError("startup_failed", "Hex process has no stdout pipe"),
-      );
-      return;
-    }
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      stdout.off("data", onData);
-      child.off("error", onError);
-      child.off("exit", onExit);
-      callerSignal?.removeEventListener("abort", onAbort);
-    };
-
-    const fail = (error: HexVoiceError): void => {
-      if (settled) {
-        return;
+  if (!response.body) {
+    return "";
+  }
+  const parts: string[] = [];
+  await consumeBoundedStream(
+    response.body,
+    signal,
+    "Hex response exceeded maximum allowed size",
+    (text) => {
+      if (text.length > 0) {
+        parts.push(text);
       }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    const onAbort = (): void => {
-      fail(new HexVoiceError("cancelled", "Hex startup was cancelled"));
-    };
-    const onError = (cause: Error): void => {
-      fail(
-        new HexVoiceError("startup_failed", "Failed to launch Hex binary", {
-          cause,
-        }),
-      );
-    };
-    const onExit = (
-      code: number | null,
-      exitSignal: NodeJS.Signals | null,
-    ): void => {
-      fail(
-        new HexVoiceError(
-          "startup_failed",
-          `Hex exited before becoming ready (${code ?? exitSignal ?? "unknown"})`,
-        ),
-      );
-    };
-    const onData = (chunk: Buffer): void => {
-      const newlineIndex = chunk.indexOf(0x0a);
-      const slice = newlineIndex >= 0 ? chunk.subarray(0, newlineIndex) : chunk;
-      totalBytes += slice.byteLength;
-      if (totalBytes > MAX_HEX_HANDSHAKE_LINE_BYTES) {
-        fail(
-          new HexVoiceError(
-            "invalid_handshake",
-            "Hex startup handshake exceeded maximum allowed line size",
-          ),
-        );
-        return;
-      }
-      chunks.push(slice);
-      if (newlineIndex >= 0) {
-        settled = true;
-        cleanup();
-        resolve(Buffer.concat(chunks).toString("utf8").trim());
-      }
-    };
-
-    const timer = setTimeout(() => {
-      fail(
-        new HexVoiceError(
-          "timeout",
-          `Hex did not become ready within ${timeoutMs}ms`,
-        ),
-      );
-    }, timeoutMs);
-    timer.unref();
-
-    if (callerSignal?.aborted) {
-      onAbort();
-      return;
-    }
-    callerSignal?.addEventListener("abort", onAbort, { once: true });
-    stdout.on("data", onData);
-    child.once("error", onError);
-    child.once("exit", onExit);
-  });
+      return false;
+    },
+  );
+  return parts.join("");
 }
 
 /**
- * Executes one authenticated HTTP request against the active embedded Hex
- * loopback server, mapping timeouts, aborts, and remote error payloads into
- * typed `HexVoiceError` instances.
+ * Processes complete SSE event blocks from a rolling text buffer, returning
+ * true once Hex emits `{"type":"ok"}` along with the remaining partial tail.
  */
-export async function requestHex(
-  fetchImpl: typeof globalThis.fetch,
-  daemon: ActiveDaemon,
+function drainSseBlocks(buffer: string): {
+  readonly completed: boolean;
+  readonly remainder: string;
+} {
+  let cursor = buffer;
+  let completed = false;
+  while (true) {
+    const boundary = cursor.search(/\r?\n\r?\n/);
+    if (boundary < 0) {
+      break;
+    }
+    const block = cursor.slice(0, boundary);
+    const sepLen = cursor.startsWith("\r\n\r\n", boundary) ? 4 : 2;
+    cursor = cursor.slice(boundary + sepLen);
+
+    const payload = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .join("\n");
+    if (payload.length > 0 && decodePrepareEvent(payload) === "ok") {
+      completed = true;
+    }
+  }
+  return { completed, remainder: cursor };
+}
+
+/**
+ * Streams SSE events from `POST /models/:id/prepare` incrementally under the
+ * active operation deadline so `{"type":"ok"}` or `{"type":"error"}` settles
+ * immediately without waiting for EOF.
+ */
+async function readPrepareSse(
+  response: Response,
+  signal: AbortSignal,
+): Promise<void> {
+  if (!response.body) {
+    throw new HexVoiceError(
+      "model_unavailable",
+      "Hex model preparation returned an empty response body",
+    );
+  }
+  let pending = "";
+  let completed = false;
+  await consumeBoundedStream(
+    response.body,
+    signal,
+    "Hex model-prepare stream exceeded maximum allowed size",
+    (text, done) => {
+      pending += text;
+      const drained = drainSseBlocks(done ? `${pending}\n\n` : pending);
+      pending = drained.remainder;
+      if (drained.completed) {
+        completed = true;
+        return true;
+      }
+      return false;
+    },
+  );
+
+  if (!completed) {
+    throw new HexVoiceError(
+      "model_unavailable",
+      "Hex model preparation ended without a completion confirmation",
+    );
+  }
+}
+
+/**
+ * Maps transport/stream rejections consistently across headers and body reads
+ * using the operation's deadline and daemon lifetime state.
+ */
+function classifyRequestFailure(args: {
+  readonly cause: unknown;
+  readonly path: string;
+  readonly timeoutMs: number;
+  readonly op: OperationDeadline;
+  readonly lifetimeSignal: AbortSignal;
+  readonly callerSignal?: AbortSignal;
+}): HexVoiceError {
+  if (args.cause instanceof HexVoiceError) {
+    return args.cause;
+  }
+  if (args.op.timedOut()) {
+    return new HexVoiceError(
+      "timeout",
+      `Hex request ${args.path} timed out after ${args.timeoutMs}ms`,
+      { cause: args.cause },
+    );
+  }
+  if (args.callerSignal?.aborted) {
+    return new HexVoiceError("cancelled", "Hex request was cancelled", {
+      cause: args.cause,
+    });
+  }
+  if (args.lifetimeSignal.aborted) {
+    return new HexVoiceError(
+      "service_exited",
+      "Embedded Hex exited during request",
+      { cause: args.cause },
+    );
+  }
+  return new HexVoiceError(
+    "request_failed",
+    `Could not reach embedded Hex at ${args.path}`,
+    { cause: args.cause },
+  );
+}
+
+/**
+ * Executes one authenticated loopback HTTP request with `redirect: "error"`,
+ * keeping the deadline alive across both headers and response consumption.
+ */
+async function withHexResponse<T>(
+  endpoint: HexEndpoint,
+  lifetimeSignal: AbortSignal,
   path: string,
-  options: HexRequestOptions,
-): Promise<Response> {
-  const op = createOperationSignal({
-    lifetime: daemon.lifetime.signal,
-    timeoutMs: options.timeoutMs,
-    callerSignal: options.callerSignal,
+  init: HexRequestInit,
+  consume: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const op = createOperationDeadline({
+    lifetimeSignal,
+    timeoutMs: init.timeoutMs,
+    callerSignal: init.callerSignal,
   });
   try {
     const headers = new Headers();
-    headers.set("authorization", `Bearer ${daemon.endpoint.token}`);
-    if (options.contentType) {
-      headers.set("content-type", options.contentType);
+    headers.set("authorization", `Bearer ${endpoint.token}`);
+    if (init.contentType) {
+      headers.set("content-type", init.contentType);
     }
-    const response = await fetchImpl(`${daemon.endpoint.url}${path}`, {
-      method: options.method ?? "GET",
+    const response = await fetch(`${endpoint.url}${path}`, {
+      method: init.method ?? "GET",
       headers,
-      body: options.body,
+      body: init.body,
+      redirect: "error",
       signal: op.signal,
     });
     if (!response.ok) {
-      const body = await readBoundedJson(response, op.signal).catch(() => null);
-      const remote = decodeRemoteError(body, response.status);
+      const text = await readBoundedText(response, op.signal).catch(() => "");
+      let parsed: unknown = null;
+      try {
+        parsed = text.length > 0 ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      const remote = decodeRemoteError(parsed, response.status);
       throw new HexVoiceError(
         "request_failed",
         `Hex rejected ${path}: ${remote.message}`,
         { status: response.status, remoteCode: remote.remoteCode },
       );
     }
-    return response;
+    return await consume(response, op.signal);
   } catch (cause) {
-    if (cause instanceof HexVoiceError) {
-      throw cause;
-    }
-    if (op.timedOut()) {
-      throw new HexVoiceError(
-        "timeout",
-        `Hex request ${path} timed out after ${options.timeoutMs}ms`,
-        { cause },
-      );
-    }
-    if (options.callerSignal?.aborted) {
-      throw new HexVoiceError("cancelled", "Hex request was cancelled", {
-        cause,
-      });
-    }
-    if (daemon.lifetime.signal.aborted) {
-      throw new HexVoiceError(
-        "service_exited",
-        "Embedded Hex exited during request",
-        { cause },
-      );
-    }
-    throw new HexVoiceError(
-      "request_failed",
-      `Could not reach embedded Hex at ${path}`,
-      { cause },
-    );
+    throw classifyRequestFailure({
+      cause,
+      path,
+      timeoutMs: init.timeoutMs,
+      op,
+      lifetimeSignal,
+      callerSignal: init.callerSignal,
+    });
   } finally {
     op.cleanup();
   }
 }
 
 /**
- * Fetches and validates `/health` from an active embedded Hex daemon.
+ * Builds an authenticated HTTP client bound to one live embedded Hex daemon.
  */
-export async function fetchHexHealth(
-  fetchImpl: typeof globalThis.fetch,
-  daemon: ActiveDaemon,
-  callerSignal?: AbortSignal,
-): Promise<HexHealth> {
-  const response = await requestHex(fetchImpl, daemon, "/health", {
-    timeoutMs: HEX_HEALTH_TIMEOUT_MS,
-    callerSignal,
-  });
-  return decodeHealthResponse(await readBoundedJson(response, callerSignal));
+export function createHexClient(
+  endpoint: HexEndpoint,
+  lifetimeSignal: AbortSignal,
+) {
+  const requestJson = (path: string, init: HexRequestInit): Promise<unknown> =>
+    withHexResponse(
+      endpoint,
+      lifetimeSignal,
+      path,
+      init,
+      async (response, signal) =>
+        parseJsonText(
+          await readBoundedText(response, signal),
+          "invalid_response",
+          "Hex returned malformed JSON payload",
+        ),
+    );
+
+  return {
+    health: async (callerSignal?: AbortSignal): Promise<HexHealth> =>
+      decodeHealthResponse(
+        await requestJson("/health", {
+          timeoutMs: HEX_HEALTH_TIMEOUT_MS,
+          callerSignal,
+        }),
+      ),
+
+    models: async (
+      callerSignal?: AbortSignal,
+    ): Promise<readonly HexModelInfo[]> =>
+      decodeModelsResponse(
+        await requestJson("/models", {
+          timeoutMs: HEX_MODELS_TIMEOUT_MS,
+          callerSignal,
+        }),
+      ),
+
+    prepareModel: async (
+      modelId: string,
+      language: string,
+      callerSignal?: AbortSignal,
+    ): Promise<void> => {
+      const query = new URLSearchParams({ language });
+      const path = `/models/${encodeURIComponent(modelId)}/prepare?${query}`;
+      await withHexResponse(
+        endpoint,
+        lifetimeSignal,
+        path,
+        {
+          method: "POST",
+          timeoutMs: HEX_PREPARE_TIMEOUT_MS,
+          callerSignal,
+        },
+        readPrepareSse,
+      );
+    },
+
+    transcribe: async (
+      wav: ArrayBuffer,
+      modelId: string,
+      language: string,
+      callerSignal?: AbortSignal,
+    ): Promise<HexTranscriptionResult> => {
+      const query = new URLSearchParams({ model: modelId, language });
+      const body = await requestJson(`/transcriptions?${query}`, {
+        method: "POST",
+        contentType: WAV_MIME_TYPE,
+        body: wav,
+        timeoutMs: HEX_TRANSCRIBE_TIMEOUT_MS,
+        callerSignal,
+      });
+      return decodeTranscriptionResponse(body);
+    },
+  };
 }
 
-/**
- * Fetches and validates `/models` from an active embedded Hex daemon.
- */
-export async function fetchHexCatalog(
-  fetchImpl: typeof globalThis.fetch,
-  daemon: ActiveDaemon,
-  callerSignal?: AbortSignal,
-): Promise<readonly HexModelInfo[]> {
-  const response = await requestHex(fetchImpl, daemon, "/models", {
-    timeoutMs: HEX_MODELS_TIMEOUT_MS,
-    callerSignal,
-  });
-  return decodeModelsResponse(await readBoundedJson(response, callerSignal));
-}
+export type HexClient = ReturnType<typeof createHexClient>;

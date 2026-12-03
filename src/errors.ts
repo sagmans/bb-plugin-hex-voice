@@ -63,8 +63,8 @@ export function toErrorMessage(error: unknown): string {
 }
 
 /**
- * Recognizes caller or timeout aborts across Node fetch and subprocess APIs so
- * cancellations propagate cleanly instead of looking like daemon crashes.
+ * Classifies explicit caller cancellations across Node fetch and subprocess
+ * APIs (distinct from operation timeouts and daemon exits).
  */
 export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {

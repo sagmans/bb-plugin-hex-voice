@@ -1,50 +1,47 @@
 /**
- * Plugin settings definition and runtime validation for Hex Voice.
+ * Plugin settings definition, owned runtime config types, and non-transforming
+ * validation schemas for Hex Voice.
  *
- * Uses strict Zod schemas so invalid paths, model ids, or language tags are
- * rejected at the BB settings boundary before reaching subprocesses.
+ * Keeps `experimental_schema` strictly non-transforming as required by the BB
+ * Plugin SDK host policy while trimming values once in `normalizeSettings`.
  */
 
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { isValidExecutableOverridePath } from "./binaries.ts";
 import {
   AUTO_SETTING,
   HEX_LANGUAGE_PATTERN,
   HEX_MODEL_ID_PATTERN,
-  MAX_SETTING_PATH_LENGTH,
 } from "./constants.ts";
-import type { HexVoiceRuntimeSettings } from "./hex-service.ts";
+
+export interface HexVoiceRuntimeSettings {
+  readonly hexBinaryPath: string;
+  readonly ffmpegBinaryPath: string;
+  readonly model: string;
+  readonly language: string;
+}
+
+export interface HexVoiceSettings extends HexVoiceRuntimeSettings {
+  readonly prewarmOnStart: boolean;
+}
 
 const binaryPathSchema = z
   .string()
-  .max(
-    MAX_SETTING_PATH_LENGTH,
-    `Path must be at most ${MAX_SETTING_PATH_LENGTH} characters`,
-  )
   .refine(
-    (value) => !/[\0\r\n]/.test(value),
-    "Path must not contain control characters",
-  )
-  .refine(
-    (value) => value.trim().length === 0 || value.trim().startsWith("/"),
-    "Leave empty for auto-detection or provide an absolute path",
+    isValidExecutableOverridePath,
+    "Leave empty for auto-detection or provide an absolute path without control characters",
   );
 
-const modelSettingSchema = z
-  .string()
-  .trim()
-  .refine(
-    (value) => value === AUTO_SETTING || HEX_MODEL_ID_PATTERN.test(value),
-    'Use "auto" or a valid Hex model id (lowercase letters, digits, "_" or "-")',
-  );
+const modelSettingSchema = z.string().refine((value) => {
+  const trimmed = value.trim();
+  return trimmed === AUTO_SETTING || HEX_MODEL_ID_PATTERN.test(trimmed);
+}, 'Use "auto" or a valid Hex model id (lowercase letters, digits, "_" or "-")');
 
-const languageSettingSchema = z
-  .string()
-  .trim()
-  .refine(
-    (value) => value === AUTO_SETTING || HEX_LANGUAGE_PATTERN.test(value),
-    'Use "auto" or a BCP-47 language code such as "en" or "tr"',
-  );
+const languageSettingSchema = z.string().refine((value) => {
+  const trimmed = value.trim();
+  return trimmed === AUTO_SETTING || HEX_LANGUAGE_PATTERN.test(trimmed);
+}, 'Use "auto" or a BCP-47 language code such as "en" or "tr"');
 
 /**
  * Registers the single settings schema for Hex Voice so values can be edited
@@ -97,18 +94,33 @@ export function defineHexVoiceSettings(bb: BbPluginApi) {
 export type HexVoiceSettingsHandle = ReturnType<typeof defineHexVoiceSettings>;
 
 /**
- * Reads the current effective plugin settings into a plain immutable runtime
- * snapshot passed into Hex service operations.
+ * Normalizes raw setting values into trimmed runtime fields so equality diffs
+ * in `onChange` and service calls operate on the exact same representation.
  */
-export async function readRuntimeSettings(
-  handle: HexVoiceSettingsHandle,
-): Promise<HexVoiceRuntimeSettings> {
-  const current = await handle.get();
+export function normalizeSettings(raw: HexVoiceSettings): HexVoiceSettings {
   return {
-    hexBinaryPath: current.hexBinaryPath.trim(),
-    ffmpegBinaryPath: current.ffmpegBinaryPath.trim(),
-    model: current.model.trim() || AUTO_SETTING,
-    language: current.language.trim() || AUTO_SETTING,
-    prewarmOnStart: current.prewarmOnStart,
+    hexBinaryPath: raw.hexBinaryPath.trim(),
+    ffmpegBinaryPath: raw.ffmpegBinaryPath.trim(),
+    model: raw.model.trim() || AUTO_SETTING,
+    language: raw.language.trim() || AUTO_SETTING,
+    prewarmOnStart: raw.prewarmOnStart,
   };
 }
+
+/**
+ * Reads and normalizes the current effective plugin settings.
+ */
+export async function readSettings(
+  handle: HexVoiceSettingsHandle,
+): Promise<HexVoiceSettings> {
+  return normalizeSettings(await handle.get());
+}
+
+/**
+ * Exposes the non-transforming setting schemas for automated smoke checks.
+ */
+export const settingSchemas = {
+  binaryPath: binaryPathSchema,
+  model: modelSettingSchema,
+  language: languageSettingSchema,
+} as const;

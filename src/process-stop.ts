@@ -1,8 +1,8 @@
 /**
  * Bounded graceful child process termination shared by `hex` and `ffmpeg`.
  *
- * Ensures stdin-owned helpers and transcoding workers never outlive plugin
- * reload, cancellation, or timeout budgets.
+ * Handles failed spawns where `child.pid` is unset without stalling on exit
+ * timers, ensuring child helpers never outlive reload, cancel, or timeout.
  */
 
 import type { ChildProcess } from "node:child_process";
@@ -15,36 +15,44 @@ export interface StopChildOptions {
 }
 
 /**
- * Resolves once a child exits or after the bounded deadline elapses, avoiding
- * listener leaks on long-lived timers.
+ * Resolves once a child terminates or fails to spawn, or after the bounded
+ * deadline elapses, detaching listeners on every path.
  */
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
     return Promise.resolve(true);
   }
   return new Promise((resolve) => {
-    const onExit = (): void => {
+    const done = (): void => {
       clearTimeout(timer);
+      child.off("exit", done);
+      child.off("error", done);
       resolve(true);
     };
     const timer = setTimeout(() => {
-      child.off("exit", onExit);
+      child.off("exit", done);
+      child.off("error", done);
       resolve(false);
     }, timeoutMs);
     timer.unref();
-    child.once("exit", onExit);
+    child.once("exit", done);
+    child.once("error", done);
   });
 }
 
 /**
  * Sends a signal to a child process while ignoring benign `ESRCH` races when
- * the process already terminated.
+ * the process already exited.
  */
 function tryKill(child: ChildProcess, signal: NodeJS.Signals): void {
   try {
     child.kill(signal);
   } catch {
-    // Process exited concurrently between the state check and kill delivery.
+    // Process exited concurrently between state check and signal delivery.
   }
 }
 
@@ -56,7 +64,11 @@ export async function stopChildProcess(
   child: ChildProcess,
   options: StopChildOptions = {},
 ): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
     return;
   }
   const graceMs = options.graceMs ?? HEX_SHUTDOWN_GRACE_MS;

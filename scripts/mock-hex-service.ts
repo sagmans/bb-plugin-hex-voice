@@ -3,10 +3,12 @@
  *
  * Implements Hex local API v2 (`ready` handshake on stdout, bearer-token auth,
  * `/health`, `/models`, SSE `/models/:id/prepare`, `/transcriptions`, and clean
- * stdin-EOF shutdown) so the supervisor is tested against a real child process.
+ * stdin-EOF shutdown) with an optional deterministic slow-request marker for
+ * cancellation-recycling assertions.
  */
 
 import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -17,10 +19,12 @@ import { SAMPLE_HEX_MODELS } from "./smoke-fixtures.ts";
 
 const MOCK_VERSION = "3.4.0-mock";
 const MOCK_API_VERSION = "2";
-const SLOW_TRANSCRIBE_DELAY_MS = 2_000;
+const SLOW_TRANSCRIBE_DELAY_MS = 10_000;
 const LOOPBACK_HOST = "127.0.0.1";
 const BEARER_TOKEN = randomBytes(24).toString("hex");
-const SLOW_MODE = process.argv.includes("--slow-once");
+const SLOW_MARKER_INDEX = process.argv.indexOf("--slow-marker");
+const SLOW_MARKER_PATH =
+  SLOW_MARKER_INDEX >= 0 ? (process.argv[SLOW_MARKER_INDEX + 1] ?? null) : null;
 let slowTriggered = false;
 
 /**
@@ -46,7 +50,8 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 /**
  * Handles `POST /transcriptions`, validating RIFF WAV bytes and optionally
- * delaying once to exercise caller cancellation recovery.
+ * writing a marker file and pausing once so smoke tests can cancel
+ * deterministically while inference is in flight.
  */
 async function handleTranscription(
   req: IncomingMessage,
@@ -56,8 +61,9 @@ async function handleTranscription(
   const body = await readBody(req);
   const model = parsed.searchParams.get("model") ?? "unknown";
   const language = parsed.searchParams.get("language") ?? "unknown";
-  if (SLOW_MODE && !slowTriggered) {
+  if (SLOW_MARKER_PATH !== null && !slowTriggered) {
     slowTriggered = true;
+    writeFileSync(SLOW_MARKER_PATH, String(process.pid), "utf8");
     await new Promise((resolve) =>
       setTimeout(resolve, SLOW_TRANSCRIBE_DELAY_MS),
     );

@@ -10,25 +10,46 @@ cd "$root"
 # shellcheck source=.githooks/lib/helpers.sh
 . "$root/.githooks/lib/helpers.sh"
 
-# Covers unstaged diffs and untracked working-tree files while failing closed on gitleaks ERR output.
-scan_worktree_secrets() {
-	local stderr_file
-	stderr_file=$(mktemp "${TMPDIR:-/tmp}/check-secrets.XXXXXX")
-	# shellcheck disable=SC2064
-	trap "rm -f -- '$stderr_file'" RETURN
+# Runs gitleaks against one invocation with an isolated empty ignore file and
+# fails closed if stderr reports an internal ERR even on exit code 0.
+run_gitleaks_checked() {
+	local stderr_file=$1
+	shift
 	local rc=0
-	gitleaks git --pre-commit --config .githooks/lib/gitleaks.toml --redact --no-banner --log-level warn . 2>"$stderr_file" || rc=$?
+	: >"$stderr_file"
+	gitleaks "$@" 2>"$stderr_file" || rc=$?
 	cat "$stderr_file" >&2
 	if [[ "$rc" -eq 0 ]] && grep -q 'ERR' "$stderr_file"; then
-		echo >&2 "❌ secret scan: gitleaks reported an error on unstaged diff"
+		echo >&2 "❌ secret scan: gitleaks reported an error"
 		return 1
 	fi
-	[[ "$rc" -eq 0 ]] || return "$rc"
-	local file
-	while IFS= read -r -d '' file; do
-		[[ -f "$file" ]] || continue
-		gitleaks file --config .githooks/lib/gitleaks.toml --redact --no-banner --log-level warn "$file"
-	done < <(git ls-files -z --others --exclude-standard)
+	return "$rc"
+}
+
+# Covers unstaged diffs and untracked working-tree files while isolating scans
+# from any untracked .gitleaksignore file.
+scan_worktree_secrets() {
+	(
+		scratch=$(mktemp -d "${TMPDIR:-/tmp}/check-secrets.XXXXXX")
+		trap '[[ -d "${scratch:-}" && "${scratch##*/}" == check-secrets.* ]] && rm -r -- "$scratch"' EXIT
+		local stderr_file="$scratch/stderr"
+		local empty_ignore="$scratch/empty-ignore"
+		: >"$empty_ignore"
+
+		run_gitleaks_checked "$stderr_file" git --pre-commit \
+			--config .githooks/lib/gitleaks.toml \
+			--gitleaks-ignore-path "$empty_ignore" \
+			--redact --no-banner --log-level warn . || return $?
+
+		local file
+		while IFS= read -r -d '' file; do
+			[[ -f "$file" ]] || continue
+			run_gitleaks_checked "$stderr_file" file \
+				--config .githooks/lib/gitleaks.toml \
+				--gitleaks-ignore-path "$empty_ignore" \
+				--redact --no-banner --log-level warn -- "$file" || return $?
+		done < <(git ls-files -z --others --exclude-standard)
+	)
 }
 
 # Only disposable at_sha worktrees need installation; never replace a clone's dependencies.

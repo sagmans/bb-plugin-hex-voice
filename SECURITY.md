@@ -26,16 +26,21 @@ Vulnerability Reporting:
   `shell: false` and explicit argument arrays. User-configured override paths
   must be absolute, contain no control characters, and point to regular
   executable files.
-- **Validated loopback handshake:** Embedded Hex handshakes are rejected unless
-  `apiVersion === "2"`, `pid` matches the spawned child PID, and the URL is a
-  plain `http://127.0.0.1:<port>` origin with no credentials, query, or path.
-- **Bounded inputs and outputs:** Incoming clips are allowlisted by MIME type
-  and extension and capped at `25 MiB`; transcoded WAV output is capped at
-  `128 MiB`; HTTP responses are capped at `4 MiB`; subprocess `stderr` capture
-  is capped at `4 KiB` (and never logged for Hex).
+- **Validated loopback handshake and redirect denial:** Embedded Hex handshakes
+  are rejected unless `apiVersion === "2"`, `pid` matches the spawned child PID,
+  the token has no whitespace or control characters, and the URL is a plain
+  `http://127.0.0.1:<1..65535>` origin with no credentials, query, or path.
+  Loopback requests always set `redirect: "error"` so audio cannot be redirected
+  off localhost.
+- **Demuxer-restricted, bounded transcoding:** Incoming clips are allowlisted by
+  MIME type (with extension fallback only on empty/`application/octet-stream`
+  MIME) and capped at `25 MiB`; `ffmpeg` runs with `-protocol_whitelist file`
+  and an audio-only `-format_whitelist` (blocking `concat`/`sdp`/`data`); WAV
+  output is capped at `128 MiB`; HTTP responses are capped at `4 MiB`; `ffmpeg`
+  stderr is stripped of temp paths, ANSI escapes, and control characters.
 - **Private temporary staging:** Audio files staged for `ffmpeg` transcoding
-  live inside per-request `0o700` directories with `0o600` file permissions and
-  are unconditionally deleted in `finally`.
+  live inside per-request `0o700` directories with `0o600` file permissions;
+  child termination is awaited before removing the temporary directory.
 - **Sanitized logging:** Logs emit only structured operational metrics (format,
   byte counts, model ID, elapsed milliseconds, exit codes) — never bearer
   tokens, audio bytes, or spoken transcripts.

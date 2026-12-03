@@ -13,11 +13,9 @@ import {
 } from "@get-bb/plugin-sdk";
 import { CLI_COMMAND_NAME } from "./constants.ts";
 import { toErrorMessage } from "./errors.ts";
+import { isReadyHexModel } from "./hex-protocol.ts";
 import type { HexServiceManager, HexStatusReport } from "./hex-service.ts";
-import {
-  type HexVoiceSettingsHandle,
-  readRuntimeSettings,
-} from "./settings.ts";
+import { type HexVoiceSettingsHandle, readSettings } from "./settings.ts";
 
 const JSON_OPTION = {
   type: "boolean",
@@ -28,7 +26,7 @@ const JSON_OPTION = {
  * Formats a concise human-readable status summary for terminal use.
  */
 function formatStatus(report: HexStatusReport): string {
-  const lines = [
+  return [
     `Status: ${report.ready ? "Ready" : `Not ready (${report.message ?? "unknown"})`}`,
     `Hex binary: ${report.hexBinaryPath ?? "missing"}`,
     `ffmpeg binary: ${report.ffmpegBinaryPath ?? "missing"}`,
@@ -36,8 +34,7 @@ function formatStatus(report: HexStatusReport): string {
     `Daemon PID: ${report.daemonPid ?? "stopped"}`,
     `Active model: ${report.selectedModel ?? "none"} (${report.selectedLanguage ?? "-"})`,
     `Installed models: ${report.installedModels.length > 0 ? report.installedModels.join(", ") : "none"}`,
-  ];
-  return lines.join("\n");
+  ].join("\n");
 }
 
 /**
@@ -60,7 +57,7 @@ export function registerHexVoiceCli(
             "Show Hex binary, ffmpeg, embedded daemon, and active model status",
           options: { json: JSON_OPTION },
           async run(input, ctx) {
-            const config = await readRuntimeSettings(settings);
+            const config = await readSettings(settings);
             const report = await service.getStatus(config, ctx.signal);
             return {
               exitCode: report.ready ? 0 : 1,
@@ -74,7 +71,7 @@ export function registerHexVoiceCli(
           summary: "List speech models reported by the embedded Hex daemon",
           options: { json: JSON_OPTION },
           async run(input, ctx) {
-            const config = await readRuntimeSettings(settings);
+            const config = await readSettings(settings);
             try {
               const result = await service.listModels(config, ctx.signal);
               if (input.options.json) {
@@ -88,12 +85,11 @@ export function registerHexVoiceCli(
                 };
               }
               const rows = result.models.map((entry) => {
-                const state =
-                  entry.installed && entry.verified
-                    ? entry.id === result.selected?.model.id
-                      ? "active"
-                      : "installed"
-                    : "available";
+                const state = isReadyHexModel(entry)
+                  ? entry.id === result.selected?.model.id
+                    ? "active"
+                    : "installed"
+                  : "available";
                 return `${entry.id.padEnd(28)} ${state.padEnd(10)} ${entry.name}`;
               });
               return { exitCode: 0, stdout: rows.join("\n") };
@@ -110,7 +106,7 @@ export function registerHexVoiceCli(
             "Start the embedded Hex daemon and load the active speech model into memory",
           options: { json: JSON_OPTION },
           async run(input, ctx) {
-            const config = await readRuntimeSettings(settings);
+            const config = await readSettings(settings);
             try {
               const resolved = await service.prewarm(config, ctx.signal);
               const payload = {

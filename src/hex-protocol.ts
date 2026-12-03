@@ -1,62 +1,34 @@
 /**
- * Wire-protocol schemas, response decoders, and model-selection policy for
- * Hex's embedded local HTTP API (version 2).
+ * Pure synchronous wire-protocol decoders and model-selection policy for Hex's
+ * embedded local HTTP API (version 2).
  *
- * Strictly validates every boundary payload from the child process so malformed
- * handshakes, non-loopback endpoints, or unexpected JSON never bypass trust
- * boundaries.
+ * Strictly validates handshake origins, path-safe model IDs, SSE progress
+ * frames, and language compatibility without performing any network or process
+ * I/O.
  */
 
 import { z } from "zod";
 import {
   AUTO_SETTING,
+  CONTROL_CHAR_PATTERN,
   HEX_API_VERSION,
   HEX_DEFAULT_LANGUAGE,
   HEX_HTTP_PROTOCOL,
   HEX_LOOPBACK_HOST,
-  MAX_HEX_RESPONSE_BYTES,
+  MAX_PORT,
+  MIN_PORT,
+  WHITESPACE_OR_CONTROL_PATTERN,
 } from "./constants.ts";
-import { HexVoiceError, isAbortError } from "./errors.ts";
+import { HexVoiceError, type HexVoiceErrorCode } from "./errors.ts";
 import type { HexUserPreferences } from "./hex-settings.ts";
-
-export interface HexEndpoint {
-  readonly url: string;
-  readonly token: string;
-  readonly apiVersion: typeof HEX_API_VERSION;
-  readonly pid: number;
-}
-
-export interface HexHealth {
-  readonly version: string;
-  readonly apiVersion: typeof HEX_API_VERSION;
-}
-
-export interface HexModelInfo {
-  readonly id: string;
-  readonly name: string;
-  readonly installed: boolean;
-  readonly verified: boolean;
-  readonly managed: boolean;
-  readonly downloadBytes: number | null;
-  readonly languages: readonly string[];
-  readonly supportsLanguageDetection: boolean;
-  readonly source: string | null;
-}
-
-export interface HexTranscriptionResult {
-  readonly transcript: string;
-  readonly durationMs: number;
-}
-
-export interface ResolvedHexModel {
-  readonly model: HexModelInfo;
-  readonly language: string;
-}
 
 const readyHandshakeSchema = z.object({
   type: z.literal("ready"),
   url: z.string().min(1),
-  token: z.string().min(1),
+  token: z
+    .string()
+    .min(1)
+    .refine((value) => !WHITESPACE_OR_CONTROL_PATTERN.test(value)),
   apiVersion: z.literal(HEX_API_VERSION),
   pid: z.number().int().positive(),
 });
@@ -66,8 +38,20 @@ const healthSchema = z.object({
   apiVersion: z.literal(HEX_API_VERSION),
 });
 
+const safeModelIdSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) =>
+      value !== "." &&
+      value !== ".." &&
+      !value.includes("/") &&
+      !value.includes("\\") &&
+      !CONTROL_CHAR_PATTERN.test(value),
+  );
+
 const modelInfoSchema = z.object({
-  id: z.string().min(1),
+  id: safeModelIdSchema,
   name: z.string().min(1),
   installed: z.boolean(),
   verified: z.boolean(),
@@ -75,8 +59,13 @@ const modelInfoSchema = z.object({
   downloadBytes: z.number().nonnegative().nullable(),
   languages: z.array(z.string().min(1)),
   supportsLanguageDetection: z.boolean(),
-  source: z.string().nullable().optional(),
+  source: z
+    .string()
+    .nullish()
+    .transform((value) => value ?? null),
 });
+
+const modelsCatalogSchema = z.array(modelInfoSchema);
 
 const transcriptionSchema = z.object({
   transcript: z.string(),
@@ -108,32 +97,85 @@ const prepareEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+export interface HexEndpoint {
+  readonly url: string;
+  readonly token: string;
+  readonly apiVersion: typeof HEX_API_VERSION;
+  readonly pid: number;
+}
+
+export type HexHealth = Readonly<z.infer<typeof healthSchema>>;
+export type HexModelInfo = Readonly<z.infer<typeof modelInfoSchema>>;
+export type HexTranscriptionResult = Readonly<
+  z.infer<typeof transcriptionSchema>
+>;
+
+export interface ResolvedHexModel {
+  readonly model: HexModelInfo;
+  readonly language: string;
+}
+
+/**
+ * Parses a JSON text payload into `unknown`, wrapping syntax errors in a typed
+ * `HexVoiceError`.
+ */
+export function parseJsonText(
+  text: string,
+  code: HexVoiceErrorCode,
+  message: string,
+): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    throw new HexVoiceError(code, message, { cause });
+  }
+}
+
+/**
+ * Validates an untrusted value against a Zod schema, throwing a typed
+ * `HexVoiceError` when the payload does not match.
+ */
+function parseSchema<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  code: HexVoiceErrorCode,
+  message: string,
+): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new HexVoiceError(code, message);
+  }
+  return parsed.data;
+}
+
+/**
+ * Reports whether a catalog model is locally installed and checksum-verified
+ * and therefore usable without triggering a network download.
+ */
+export function isReadyHexModel(model: HexModelInfo): boolean {
+  return model.installed && model.verified;
+}
+
 /**
  * Validates that the embedded Hex service announced a strictly loopback HTTP
- * endpoint bound to the exact child PID that we spawned.
+ * origin (`127.0.0.1:1..65535`) bound to the exact child PID we spawned.
  */
 export function decodeReadyHandshake(
   line: string,
   expectedPid: number,
 ): HexEndpoint {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch (cause) {
-    throw new HexVoiceError(
-      "invalid_handshake",
-      "Hex returned malformed startup handshake JSON",
-      { cause },
-    );
-  }
-  const parsed = readyHandshakeSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new HexVoiceError(
-      "invalid_handshake",
-      "Hex returned an incompatible or incomplete startup handshake",
-    );
-  }
-  if (parsed.data.pid !== expectedPid) {
+  const raw = parseJsonText(
+    line,
+    "invalid_handshake",
+    "Hex returned malformed startup handshake JSON",
+  );
+  const data = parseSchema(
+    readyHandshakeSchema,
+    raw,
+    "invalid_handshake",
+    "Hex returned an incompatible or incomplete startup handshake",
+  );
+  if (data.pid !== expectedPid) {
     throw new HexVoiceError(
       "invalid_handshake",
       "Hex handshake PID did not match the spawned child process",
@@ -142,7 +184,7 @@ export function decodeReadyHandshake(
 
   let parsedUrl: URL;
   try {
-    parsedUrl = new URL(parsed.data.url);
+    parsedUrl = new URL(data.url);
   } catch (cause) {
     throw new HexVoiceError(
       "invalid_handshake",
@@ -151,11 +193,17 @@ export function decodeReadyHandshake(
     );
   }
 
+  const portNumber = Number(parsedUrl.port);
+  const validPort =
+    /^\d+$/.test(parsedUrl.port) &&
+    Number.isInteger(portNumber) &&
+    portNumber >= MIN_PORT &&
+    portNumber <= MAX_PORT;
   const normalizedPath = parsedUrl.pathname;
   if (
     parsedUrl.protocol !== HEX_HTTP_PROTOCOL ||
     parsedUrl.hostname !== HEX_LOOPBACK_HOST ||
-    parsedUrl.port.length === 0 ||
+    !validPort ||
     parsedUrl.username.length > 0 ||
     parsedUrl.password.length > 0 ||
     parsedUrl.search.length > 0 ||
@@ -170,111 +218,34 @@ export function decodeReadyHandshake(
 
   return {
     url: parsedUrl.origin,
-    token: parsed.data.token,
+    token: data.token,
     apiVersion: HEX_API_VERSION,
-    pid: parsed.data.pid,
+    pid: data.pid,
   };
-}
-
-/**
- * Reads a bounded UTF-8 text body from a Hex HTTP response so oversized
- * responses cannot exhaust server memory.
- */
-export async function readBoundedResponseText(
-  response: Response,
-  signal?: AbortSignal,
-): Promise<string> {
-  if (!response.body) {
-    return "";
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  const parts: string[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) {
-        break;
-      }
-      totalBytes += chunk.value.byteLength;
-      if (totalBytes > MAX_HEX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new HexVoiceError(
-          "invalid_response",
-          "Hex response exceeded maximum allowed size",
-        );
-      }
-      parts.push(decoder.decode(chunk.value, { stream: true }));
-    }
-    parts.push(decoder.decode());
-    return parts.join("");
-  } catch (cause) {
-    if (cause instanceof HexVoiceError) {
-      throw cause;
-    }
-    if (isAbortError(cause, signal)) {
-      throw new HexVoiceError("cancelled", "Hex request was cancelled", {
-        cause,
-      });
-    }
-    throw new HexVoiceError(
-      "invalid_response",
-      "Failed while reading Hex response body",
-      { cause },
-    );
-  }
-}
-
-/**
- * Parses a bounded JSON body from Hex with typed domain errors.
- */
-export async function readBoundedJson(
-  response: Response,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  const text = await readBoundedResponseText(response, signal);
-  try {
-    return JSON.parse(text);
-  } catch (cause) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned malformed JSON payload",
-      { cause },
-    );
-  }
 }
 
 /**
  * Decodes `/health` responses and enforces Hex local API v2 compatibility.
  */
 export function decodeHealthResponse(body: unknown): HexHealth {
-  const parsed = healthSchema.safeParse(body);
-  if (!parsed.success) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned an invalid /health payload",
-    );
-  }
-  return parsed.data;
+  return parseSchema(
+    healthSchema,
+    body,
+    "invalid_response",
+    "Hex returned an invalid /health payload",
+  );
 }
 
 /**
  * Decodes `/models` catalog entries exposed by the embedded Hex service.
  */
 export function decodeModelsResponse(body: unknown): readonly HexModelInfo[] {
-  const parsed = z.array(modelInfoSchema).safeParse(body);
-  if (!parsed.success) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned an invalid /models catalog payload",
-    );
-  }
-  return parsed.data.map((entry) => ({
-    ...entry,
-    source: entry.source ?? null,
-  }));
+  return parseSchema(
+    modelsCatalogSchema,
+    body,
+    "invalid_response",
+    "Hex returned an invalid /models catalog payload",
+  );
 }
 
 /**
@@ -283,14 +254,12 @@ export function decodeModelsResponse(body: unknown): readonly HexModelInfo[] {
 export function decodeTranscriptionResponse(
   body: unknown,
 ): HexTranscriptionResult {
-  const parsed = transcriptionSchema.safeParse(body);
-  if (!parsed.success) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned an invalid /transcriptions payload",
-    );
-  }
-  return parsed.data;
+  return parseSchema(
+    transcriptionSchema,
+    body,
+    "invalid_response",
+    "Hex returned an invalid /transcriptions payload",
+  );
 }
 
 /**
@@ -311,92 +280,65 @@ export function decodeRemoteError(
 }
 
 /**
- * Processes one SSE data frame from `POST /models/:id/prepare`, returning true
- * once the model is ready and throwing on explicit service errors.
+ * Parses one SSE `data:` payload from `POST /models/:id/prepare`, returning
+ * `"ok"` once Metal preparation finishes, `"progress"` for intermediate states,
+ * or throwing a typed error on explicit failure events.
  */
-function handlePrepareFrame(data: string): boolean {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(data);
-  } catch (cause) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned malformed model-prepare event JSON",
-      { cause },
-    );
+export function decodePrepareEvent(data: string): "progress" | "ok" {
+  const raw = parseJsonText(
+    data,
+    "invalid_response",
+    "Hex returned malformed model-prepare event JSON",
+  );
+  const event = parseSchema(
+    prepareEventSchema,
+    raw,
+    "invalid_response",
+    "Hex returned an unknown model-prepare event",
+  );
+  if (event.type === "ok") {
+    return "ok";
   }
-  const parsed = prepareEventSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new HexVoiceError(
-      "invalid_response",
-      "Hex returned an unknown model-prepare event",
-    );
-  }
-  if (parsed.data.type === "ok") {
-    return true;
-  }
-  if (parsed.data.type === "error") {
+  if (event.type === "error") {
     const detail =
-      parsed.data.error?.message ??
-      parsed.data.error?.code ??
+      event.error?.message ??
+      event.error?.code ??
       "Hex could not prepare the model";
     throw new HexVoiceError("model_unavailable", detail, {
-      remoteCode: parsed.data.error?.code,
+      remoteCode: event.error?.code,
     });
   }
-  return false;
+  return "progress";
 }
 
 /**
- * Consumes the SSE stream from `POST /models/:id/prepare` until Hex emits
- * `{"type":"ok"}`, ensuring the model is loaded and warm in Metal memory.
+ * Resolves a matching language identifier from a model's declared capabilities,
+ * checking `auto` before wildcard `"*"` and matching case-insensitively.
  */
-export async function consumePrepareSse(
-  response: Response,
-  signal?: AbortSignal,
-): Promise<void> {
-  const text = await readBoundedResponseText(response, signal);
-  const blocks = text.split(/\r?\n\r?\n/);
-  let completed = false;
-
-  for (const block of blocks) {
-    const dataLines = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim());
-    if (dataLines.length === 0) {
-      continue;
-    }
-    const payload = dataLines.join("\n");
-    if (payload.length === 0) {
-      continue;
-    }
-    if (handlePrepareFrame(payload)) {
-      completed = true;
-    }
+function matchModelLanguage(
+  model: HexModelInfo,
+  candidate: string,
+): string | null {
+  const normalized = candidate.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return null;
   }
-
-  if (!completed) {
-    throw new HexVoiceError(
-      "model_unavailable",
-      "Hex model preparation ended without a completion confirmation",
-    );
+  if (normalized === AUTO_SETTING) {
+    return model.supportsLanguageDetection &&
+      model.languages.some((lang) => lang.toLowerCase() === AUTO_SETTING)
+      ? AUTO_SETTING
+      : null;
   }
-}
-
-/**
- * Checks whether a model declares support for a specific language code.
- */
-function supportsLanguage(model: HexModelInfo, language: string): boolean {
+  const exact = model.languages.find(
+    (lang) => lang.toLowerCase() === normalized,
+  );
+  if (exact !== undefined) {
+    return exact;
+  }
   if (model.languages.includes("*")) {
-    return true;
+    return normalized;
   }
-  if (language === AUTO_SETTING) {
-    return (
-      model.supportsLanguageDetection && model.languages.includes(AUTO_SETTING)
-    );
-  }
-  return model.languages.includes(language);
+  return null;
 }
 
 /**
@@ -410,23 +352,29 @@ function resolveModelLanguage(
   hexPrefs: HexUserPreferences,
 ): string {
   const explicit = configuredLanguage.trim();
-  if (explicit.length > 0 && explicit !== AUTO_SETTING) {
-    if (!supportsLanguage(model, explicit)) {
+  if (explicit.length > 0 && explicit.toLowerCase() !== AUTO_SETTING) {
+    const matched = matchModelLanguage(model, explicit);
+    if (matched === null) {
       throw new HexVoiceError(
         "invalid_setting",
         `Hex model "${model.id}" does not support language "${explicit}"`,
       );
     }
-    return explicit;
+    return matched;
   }
-  if (hexPrefs.language && supportsLanguage(model, hexPrefs.language)) {
-    return hexPrefs.language;
+  if (hexPrefs.language) {
+    const matchedPref = matchModelLanguage(model, hexPrefs.language);
+    if (matchedPref !== null) {
+      return matchedPref;
+    }
   }
-  if (supportsLanguage(model, AUTO_SETTING)) {
-    return AUTO_SETTING;
+  const autoMatch = matchModelLanguage(model, AUTO_SETTING);
+  if (autoMatch !== null) {
+    return autoMatch;
   }
-  if (supportsLanguage(model, HEX_DEFAULT_LANGUAGE)) {
-    return HEX_DEFAULT_LANGUAGE;
+  const defaultMatch = matchModelLanguage(model, HEX_DEFAULT_LANGUAGE);
+  if (defaultMatch !== null) {
+    return defaultMatch;
   }
   const fallback = model.languages[0];
   if (!fallback) {
@@ -449,9 +397,7 @@ export function resolveTargetModel(args: {
   readonly hexPrefs: HexUserPreferences;
   readonly catalog: readonly HexModelInfo[];
 }): ResolvedHexModel {
-  const readyModels = args.catalog.filter(
-    (entry) => entry.installed && entry.verified,
-  );
+  const readyModels = args.catalog.filter(isReadyHexModel);
   const explicitModel = args.configuredModel.trim();
 
   let selected: HexModelInfo | undefined;
@@ -463,7 +409,7 @@ export function resolveTargetModel(args: {
         `Configured Hex model "${explicitModel}" is not in Hex's catalog`,
       );
     }
-    if (!match.installed || !match.verified) {
+    if (!isReadyHexModel(match)) {
       throw new HexVoiceError(
         "model_unavailable",
         `Configured Hex model "${explicitModel}" is not installed; download it in Hex first`,

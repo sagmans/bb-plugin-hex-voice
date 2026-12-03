@@ -1,36 +1,28 @@
 /**
  * Lifecycle supervisor for the warm embedded `hex service --embedded` daemon.
  *
- * Serializes Metal model preparation and transcription, recovers cleanly from
- * crashes or aborted native inference, and stops the child process immediately
- * when the plugin unloads or reloads.
+ * Uses an explicit daemon state machine (`idle | starting | ready | disposed`)
+ * plus a tracked `stopping` set so concurrent callers, binary switches, aborts,
+ * timeouts, and plugin reloads never poison sibling calls or orphan child
+ * processes. Runs `ffmpeg` transcoding before acquiring the Metal work queue so
+ * invalid clips fail fast and decoding overlaps daemon startup.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { resolveFfmpegBinary, resolveHexBinary } from "./binaries.ts";
 import {
   HEX_EMBEDDED_ARGS,
-  HEX_PREPARE_TIMEOUT_MS,
   HEX_STARTUP_TIMEOUT_MS,
-  HEX_TRANSCRIBE_TIMEOUT_MS,
-  WAV_MIME_TYPE,
+  MAX_HEX_HANDSHAKE_LINE_BYTES,
 } from "./constants.ts";
 import { HexVoiceError, isAbortError, toErrorMessage } from "./errors.ts";
+import { createHexClient, type HexClient } from "./hex-client.ts";
 import {
-  type ActiveDaemon,
-  fetchHexCatalog,
-  fetchHexHealth,
-  readReadyLine,
-  requestHex,
-  toExactArrayBuffer,
-} from "./hex-client.ts";
-import {
-  consumePrepareSse,
   decodeReadyHandshake,
-  decodeTranscriptionResponse,
+  type HexEndpoint,
   type HexModelInfo,
+  isReadyHexModel,
   type ResolvedHexModel,
-  readBoundedJson,
   resolveTargetModel,
 } from "./hex-protocol.ts";
 import {
@@ -38,15 +30,8 @@ import {
   readHexUserPreferences,
 } from "./hex-settings.ts";
 import { stopChildProcess } from "./process-stop.ts";
+import type { HexVoiceRuntimeSettings } from "./settings.ts";
 import { transcodeToWav } from "./transcode.ts";
-
-export interface HexVoiceRuntimeSettings {
-  readonly hexBinaryPath: string;
-  readonly ffmpegBinaryPath: string;
-  readonly model: string;
-  readonly language: string;
-  readonly prewarmOnStart: boolean;
-}
 
 export interface HexVoiceLogger {
   info(message: string): void;
@@ -56,11 +41,8 @@ export interface HexVoiceLogger {
 
 export interface HexServiceDeps {
   readonly logger: HexVoiceLogger;
-  readonly spawnImpl?: typeof spawn;
-  readonly fetchImpl?: typeof globalThis.fetch;
   readonly readHexPrefs?: () => Promise<HexUserPreferences>;
   readonly hexArgs?: readonly string[];
-  readonly startupTimeoutMs?: number;
 }
 
 export interface HexStatusReport {
@@ -75,64 +57,279 @@ export interface HexStatusReport {
   readonly installedModels: readonly string[];
 }
 
+interface ActiveDaemon {
+  readonly binaryPath: string;
+  readonly child: ChildProcess;
+  readonly endpoint: HexEndpoint;
+  readonly lifetime: AbortController;
+  readonly client: HexClient;
+}
+
+type DaemonState =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "starting";
+      readonly binaryPath: string;
+      readonly controller: AbortController;
+      readonly promise: Promise<ActiveDaemon>;
+    }
+  | { readonly kind: "ready"; readonly daemon: ActiveDaemon }
+  | { readonly kind: "disposed" };
+
 interface SupervisorState {
-  active: ActiveDaemon | null;
-  starting: Promise<ActiveDaemon> | null;
+  daemonState: DaemonState;
   workQueue: Promise<unknown>;
+  readonly stopping: Set<Promise<void>>;
   readonly disposeController: AbortController;
   readonly logger: HexVoiceLogger;
-  readonly spawnImpl: typeof spawn;
-  readonly fetchImpl: typeof globalThis.fetch;
   readonly readHexPrefs: () => Promise<HexUserPreferences>;
   readonly hexArgs: readonly string[];
-  readonly startupTimeoutMs: number;
 }
 
 /**
- * Stops one embedded daemon instance and clears it if still current.
+ * Throws a cancellation or disposal error immediately when a signal has already
+ * fired before starting work.
  */
-async function stopDaemon(
+function assertNotAborted(
+  disposeSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): void {
+  if (disposeSignal.aborted) {
+    throw new HexVoiceError("service_exited", "Hex Voice plugin is disposed");
+  }
+  if (callerSignal?.aborted) {
+    throw new HexVoiceError("cancelled", "Hex request was cancelled");
+  }
+}
+
+/**
+ * Combines the plugin disposal signal with an optional caller signal.
+ */
+function combineWithDispose(
+  disposeSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): AbortSignal {
+  return callerSignal
+    ? AbortSignal.any([disposeSignal, callerSignal])
+    : disposeSignal;
+}
+
+/**
+ * Races an awaited promise against an optional caller `AbortSignal` so waiting
+ * callers abort promptly without cancelling shared startup work owned by the
+ * supervisor.
+ */
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  if (!callerSignal) {
+    return promise;
+  }
+  if (callerSignal.aborted) {
+    return Promise.reject(
+      new HexVoiceError("cancelled", "Hex request was cancelled"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new HexVoiceError("cancelled", "Hex request was cancelled"));
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        callerSignal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Reads the single JSON ready line emitted on stdout by `hex service --embedded`
+ * under strict line-length and startup timeout bounds.
+ */
+function readReadyLine(
+  child: ChildProcess,
+  timeoutMs: number,
+  startSignal: AbortSignal,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const stdout = child.stdout;
+    if (!stdout) {
+      reject(
+        new HexVoiceError("startup_failed", "Hex process has no stdout pipe"),
+      );
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      stdout.off("data", onData);
+      child.off("error", onError);
+      child.off("exit", onExit);
+      startSignal.removeEventListener("abort", onAbort);
+    };
+    const fail = (error: HexVoiceError): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = (): void =>
+      fail(new HexVoiceError("service_exited", "Hex startup was aborted"));
+    const onError = (cause: Error): void =>
+      fail(
+        new HexVoiceError("startup_failed", "Failed to launch Hex binary", {
+          cause,
+        }),
+      );
+    const onExit = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void =>
+      fail(
+        new HexVoiceError(
+          "startup_failed",
+          `Hex exited before becoming ready (${code ?? exitSignal ?? "unknown"})`,
+        ),
+      );
+    const onData = (chunk: Buffer): void => {
+      const newlineIndex = chunk.indexOf(0x0a);
+      const slice = newlineIndex >= 0 ? chunk.subarray(0, newlineIndex) : chunk;
+      totalBytes += slice.byteLength;
+      if (totalBytes > MAX_HEX_HANDSHAKE_LINE_BYTES) {
+        fail(
+          new HexVoiceError(
+            "invalid_handshake",
+            "Hex startup handshake exceeded maximum allowed line size",
+          ),
+        );
+        return;
+      }
+      chunks.push(slice);
+      if (newlineIndex >= 0) {
+        settled = true;
+        cleanup();
+        resolve(Buffer.concat(chunks).toString("utf8").trim());
+      }
+    };
+
+    const timer = setTimeout(() => {
+      fail(
+        new HexVoiceError(
+          "timeout",
+          `Hex did not become ready within ${timeoutMs}ms`,
+        ),
+      );
+    }, timeoutMs);
+    timer.unref();
+
+    if (startSignal.aborted) {
+      onAbort();
+      return;
+    }
+    startSignal.addEventListener("abort", onAbort, { once: true });
+    stdout.on("data", onData);
+    child.once("error", onError);
+    child.once("exit", onExit);
+  });
+}
+
+/**
+ * Stops one embedded daemon and tracks the teardown promise in `state.stopping`
+ * so `restart()` and `dispose()` never return while an old child holds Metal.
+ */
+function stopDaemon(
   state: SupervisorState,
   target: ActiveDaemon,
 ): Promise<void> {
-  if (state.active === target) {
-    state.active = null;
+  if (
+    state.daemonState.kind === "ready" &&
+    state.daemonState.daemon === target
+  ) {
+    state.daemonState = state.disposeController.signal.aborted
+      ? { kind: "disposed" }
+      : { kind: "idle" };
   }
   if (!target.lifetime.signal.aborted) {
     target.lifetime.abort(
       new HexVoiceError("service_exited", "Embedded Hex service stopped"),
     );
   }
-  await stopChildProcess(target.child, { closeStdin: true });
+  const tracked = stopChildProcess(target.child, { closeStdin: true }).finally(
+    () => {
+      state.stopping.delete(tracked);
+    },
+  );
+  state.stopping.add(tracked);
+  return tracked;
 }
 
 /**
- * Spawns `hex service --embedded`, verifies its ready handshake, and attaches
- * unexpected-exit cleanup so crashes invalidate the cached handle immediately.
+ * Attaches unexpected-exit monitoring to a live embedded daemon so crashes
+ * clear `daemonState` and abort in-flight requests immediately.
+ */
+function attachDaemonExitHandler(
+  state: SupervisorState,
+  daemon: ActiveDaemon,
+): void {
+  daemon.child.once("exit", (code, exitSignal) => {
+    if (
+      state.daemonState.kind === "ready" &&
+      state.daemonState.daemon === daemon
+    ) {
+      state.daemonState = state.disposeController.signal.aborted
+        ? { kind: "disposed" }
+        : { kind: "idle" };
+    }
+    if (!daemon.lifetime.signal.aborted) {
+      daemon.lifetime.abort(
+        new HexVoiceError(
+          "service_exited",
+          `Embedded Hex exited (${code ?? exitSignal ?? "unknown"})`,
+        ),
+      );
+      state.logger.warn(
+        `Embedded Hex exited unexpectedly (pid=${daemon.endpoint.pid} code=${code ?? "null"} signal=${exitSignal ?? "none"})`,
+      );
+    }
+  });
+}
+
+/**
+ * Spawns `hex service --embedded` owned solely by the supervisor's start
+ * controller (never a single caller's signal) and transitions `daemonState`
+ * atomically once verified.
  */
 async function launchDaemon(
   state: SupervisorState,
   binaryPath: string,
-  callerSignal?: AbortSignal,
+  startController: AbortController,
 ): Promise<ActiveDaemon> {
-  if (state.disposeController.signal.aborted) {
-    throw new HexVoiceError("service_exited", "Hex Voice plugin is disposed");
-  }
-  const child = state.spawnImpl(binaryPath, [...state.hexArgs], {
+  const startSignal = AbortSignal.any([
+    state.disposeController.signal,
+    startController.signal,
+  ]);
+  const child = spawn(binaryPath, [...state.hexArgs], {
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
   });
-  // Drain stderr silently so the buffer never blocks and local paths stay out of logs.
+  // Drain stderr silently so pipes never stall and local host paths never leak.
   child.stderr?.resume();
-
-  const startSignal = callerSignal
-    ? AbortSignal.any([state.disposeController.signal, callerSignal])
-    : state.disposeController.signal;
 
   try {
     const line = await readReadyLine(
       child,
-      state.startupTimeoutMs,
+      HEX_STARTUP_TIMEOUT_MS,
       startSignal,
     );
     const childPid = child.pid;
@@ -152,199 +349,191 @@ async function launchDaemon(
     child.stdout?.resume();
 
     const lifetime = new AbortController();
-    const daemon: ActiveDaemon = { binaryPath, child, endpoint, lifetime };
-    child.once("exit", (code, exitSignal) => {
-      if (state.active === daemon) {
-        state.active = null;
-      }
-      if (!lifetime.signal.aborted) {
-        lifetime.abort(
-          new HexVoiceError(
-            "service_exited",
-            `Embedded Hex exited (${code ?? exitSignal ?? "unknown"})`,
-          ),
-        );
-        state.logger.warn(
-          `Embedded Hex exited unexpectedly (pid=${endpoint.pid} code=${code ?? "null"} signal=${exitSignal ?? "none"})`,
-        );
-      }
-    });
+    const daemon: ActiveDaemon = {
+      binaryPath,
+      child,
+      endpoint,
+      lifetime,
+      client: createHexClient(endpoint, lifetime.signal),
+    };
+    attachDaemonExitHandler(state, daemon);
 
-    if (state.disposeController.signal.aborted) {
+    if (
+      startSignal.aborted ||
+      state.daemonState.kind !== "starting" ||
+      state.daemonState.controller !== startController
+    ) {
       await stopDaemon(state, daemon);
       throw new HexVoiceError(
         "service_exited",
-        "Hex Voice plugin was disposed during startup",
+        "Hex startup was superseded or disposed",
       );
     }
-    state.active = daemon;
+
+    state.daemonState = { kind: "ready", daemon };
     state.logger.info(`Started embedded Hex daemon (pid=${endpoint.pid})`);
     return daemon;
   } catch (error) {
-    await stopChildProcess(child, { closeStdin: true });
+    if (
+      state.daemonState.kind === "starting" &&
+      state.daemonState.controller === startController
+    ) {
+      state.daemonState = state.disposeController.signal.aborted
+        ? { kind: "disposed" }
+        : { kind: "idle" };
+    }
+    const cleanup = stopChildProcess(child, { closeStdin: true }).finally(
+      () => {
+        state.stopping.delete(cleanup);
+      },
+    );
+    state.stopping.add(cleanup);
+    await cleanup;
     throw error;
   }
 }
 
 /**
- * Returns the live embedded daemon for `binaryPath`, coalescing concurrent
- * cold-start requests into a single child spawn.
+ * Returns the active embedded daemon matching `binaryPath`, looping after every
+ * state transition so concurrent binary switches or restarts never race or
+ * orphan processes.
  */
 async function ensureDaemon(
   state: SupervisorState,
   binaryPath: string,
   callerSignal?: AbortSignal,
 ): Promise<ActiveDaemon> {
-  if (state.disposeController.signal.aborted) {
-    throw new HexVoiceError("service_exited", "Hex Voice plugin is disposed");
-  }
-  if (
-    state.active &&
-    state.active.binaryPath === binaryPath &&
-    !state.active.lifetime.signal.aborted
-  ) {
-    return state.active;
-  }
-  if (state.active && state.active.binaryPath !== binaryPath) {
-    await stopDaemon(state, state.active);
-  }
-  if (state.starting) {
-    return state.starting;
-  }
-  const promise = launchDaemon(state, binaryPath, callerSignal).finally(() => {
-    if (state.starting === promise) {
-      state.starting = null;
+  while (true) {
+    assertNotAborted(state.disposeController.signal, callerSignal);
+    const current = state.daemonState;
+    if (current.kind === "disposed") {
+      throw new HexVoiceError("service_exited", "Hex Voice plugin is disposed");
     }
-  });
-  state.starting = promise;
-  return promise;
+    if (current.kind === "ready") {
+      if (
+        current.daemon.binaryPath === binaryPath &&
+        !current.daemon.lifetime.signal.aborted
+      ) {
+        return current.daemon;
+      }
+      await raceWithAbort(stopDaemon(state, current.daemon), callerSignal);
+      continue;
+    }
+    if (current.kind === "starting") {
+      if (current.binaryPath === binaryPath) {
+        return raceWithAbort(current.promise, callerSignal);
+      }
+      current.controller.abort();
+      await raceWithAbort(
+        current.promise.catch(() => undefined),
+        callerSignal,
+      );
+      continue;
+    }
+
+    const controller = new AbortController();
+    const promise = launchDaemon(state, binaryPath, controller);
+    state.daemonState = { kind: "starting", binaryPath, controller, promise };
+    return raceWithAbort(promise, callerSignal);
+  }
 }
 
 /**
- * Serializes Metal inference and model preparation calls so concurrent Mac and
- * iOS requests do not fight over a single daemon or cancel each other's worker.
+ * Serializes Metal preparation and inference calls while allowing queued
+ * callers to cancel immediately without running ahead-of-line work.
  */
 function serializeWork<T>(
   state: SupervisorState,
+  callerSignal: AbortSignal | undefined,
   task: () => Promise<T>,
 ): Promise<T> {
-  const run = state.workQueue.then(task, task);
-  state.workQueue = run.then(
-    () => undefined,
-    () => undefined,
+  assertNotAborted(state.disposeController.signal, callerSignal);
+  const previous = state.workQueue;
+  let releaseTurn: () => void = () => {};
+  state.workQueue = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+
+  const combined = combineWithDispose(
+    state.disposeController.signal,
+    callerSignal,
   );
-  return run;
+  return (async () => {
+    try {
+      await raceWithAbort(previous, combined);
+      assertNotAborted(state.disposeController.signal, callerSignal);
+      return await task();
+    } finally {
+      releaseTurn();
+    }
+  })();
 }
 
 /**
- * Queries Hex's `/models` catalog and resolves the effective installed model
- * and language from plugin settings plus Hex's user preferences.
+ * Fetches Hex's model catalog and user preferences in parallel.
  */
-async function resolveDaemonModel(
+async function loadCatalogAndPrefs(
   state: SupervisorState,
   daemon: ActiveDaemon,
-  settings: HexVoiceRuntimeSettings,
   callerSignal?: AbortSignal,
 ): Promise<{
   readonly catalog: readonly HexModelInfo[];
-  readonly resolved: ResolvedHexModel;
+  readonly hexPrefs: HexUserPreferences;
 }> {
   const [catalog, hexPrefs] = await Promise.all([
-    fetchHexCatalog(state.fetchImpl, daemon, callerSignal),
+    daemon.client.models(callerSignal),
     state.readHexPrefs(),
   ]);
+  return { catalog, hexPrefs };
+}
+
+/**
+ * Ensures the embedded daemon for `hexPath` is running and resolves the active
+ * installed Hex model and language in one step.
+ */
+async function resolveDaemonTarget(
+  state: SupervisorState,
+  hexPath: string,
+  settings: HexVoiceRuntimeSettings,
+  callerSignal?: AbortSignal,
+): Promise<{
+  readonly daemon: ActiveDaemon;
+  readonly resolved: ResolvedHexModel;
+}> {
+  const daemon = await ensureDaemon(state, hexPath, callerSignal);
+  const { catalog, hexPrefs } = await loadCatalogAndPrefs(
+    state,
+    daemon,
+    callerSignal,
+  );
   const resolved = resolveTargetModel({
     configuredModel: settings.model,
     configuredLanguage: settings.language,
     hexPrefs,
     catalog,
   });
-  return { catalog, resolved };
+  return { daemon, resolved };
 }
 
 /**
- * Runs a live readiness check covering binary resolution, daemon health, and
- * verified model availability.
+ * Executes a Metal operation against `daemon` and recycles the embedded process
+ * whenever cancellation, timeout, or unexpected exit could leave native work
+ * wedged inside Hex.
  */
-async function readStatusReport(
+async function runWithDaemonRecovery<T>(
   state: SupervisorState,
-  settings: HexVoiceRuntimeSettings,
-  callerSignal?: AbortSignal,
-): Promise<HexStatusReport> {
-  let hexBinaryPath: string | null = null;
-  let ffmpegBinaryPath: string | null = null;
+  daemon: ActiveDaemon,
+  callerSignal: AbortSignal | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
   try {
-    hexBinaryPath = await resolveHexBinary(settings.hexBinaryPath);
-    ffmpegBinaryPath = await resolveFfmpegBinary(settings.ffmpegBinaryPath);
-    const daemon = await ensureDaemon(state, hexBinaryPath, callerSignal);
-    const health = await fetchHexHealth(state.fetchImpl, daemon, callerSignal);
-    const { catalog, resolved } = await resolveDaemonModel(
-      state,
-      daemon,
-      settings,
-      callerSignal,
-    );
-    return {
-      ready: true,
-      message: null,
-      hexBinaryPath,
-      ffmpegBinaryPath,
-      hexVersion: health.version,
-      daemonPid: daemon.endpoint.pid,
-      selectedModel: resolved.model.id,
-      selectedLanguage: resolved.language,
-      installedModels: catalog
-        .filter((entry) => entry.installed && entry.verified)
-        .map((entry) => entry.id),
-    };
+    return await operation();
   } catch (error) {
-    return {
-      ready: false,
-      message: toErrorMessage(error),
-      hexBinaryPath,
-      ffmpegBinaryPath,
-      hexVersion: null,
-      daemonPid: state.active?.endpoint.pid ?? null,
-      selectedModel: null,
-      selectedLanguage: null,
-      installedModels: [],
-    };
-  }
-}
-
-/**
- * Runs model preparation (`POST /models/:id/prepare`) to load the active
- * installed model into Metal memory before the user's first voice tap.
- */
-async function runPrewarm(
-  state: SupervisorState,
-  settings: HexVoiceRuntimeSettings,
-  callerSignal?: AbortSignal,
-): Promise<ResolvedHexModel> {
-  const hexPath = await resolveHexBinary(settings.hexBinaryPath);
-  const daemon = await ensureDaemon(state, hexPath, callerSignal);
-  const { resolved } = await resolveDaemonModel(
-    state,
-    daemon,
-    settings,
-    callerSignal,
-  );
-  const query = new URLSearchParams({ language: resolved.language });
-  const path = `/models/${encodeURIComponent(resolved.model.id)}/prepare?${query}`;
-  const startedAt = Date.now();
-  try {
-    const response = await requestHex(state.fetchImpl, daemon, path, {
-      method: "POST",
-      timeoutMs: HEX_PREPARE_TIMEOUT_MS,
-      callerSignal,
-    });
-    await consumePrepareSse(response, callerSignal);
-    state.logger.info(
-      `Prewarmed Hex model=${resolved.model.id} language=${resolved.language} elapsedMs=${Date.now() - startedAt}`,
-    );
-    return resolved;
-  } catch (error) {
-    if (isAbortError(error, callerSignal)) {
+    const shouldRecycle =
+      isAbortError(error, callerSignal) ||
+      (error instanceof HexVoiceError &&
+        (error.code === "timeout" || error.code === "service_exited"));
+    if (shouldRecycle) {
       await stopDaemon(state, daemon);
     }
     throw error;
@@ -352,8 +541,164 @@ async function runPrewarm(
 }
 
 /**
- * Validates, transcodes, and transcribes one browser or iOS audio clip through
- * the warm embedded Hex service.
+ * Runs a parallel, non-lossy status check so `bb hex-voice status` preserves
+ * discovered binary paths, Hex version, and installed models even when one
+ * downstream check (such as `ffmpeg` or model selection) fails.
+ */
+async function readStatusReport(
+  state: SupervisorState,
+  settings: HexVoiceRuntimeSettings,
+  callerSignal?: AbortSignal,
+): Promise<HexStatusReport> {
+  const [hexResult, ffmpegResult] = await Promise.allSettled([
+    resolveHexBinary(settings.hexBinaryPath),
+    resolveFfmpegBinary(settings.ffmpegBinaryPath),
+  ]);
+  const hexBinaryPath =
+    hexResult.status === "fulfilled" ? hexResult.value : null;
+  const ffmpegBinaryPath =
+    ffmpegResult.status === "fulfilled" ? ffmpegResult.value : null;
+
+  let hexVersion: string | null = null;
+  let daemonPid: number | null =
+    state.daemonState.kind === "ready"
+      ? state.daemonState.daemon.endpoint.pid
+      : null;
+  let installedModels: readonly string[] = [];
+  let selectedModel: string | null = null;
+  let selectedLanguage: string | null = null;
+  const errors: string[] = [];
+
+  if (hexResult.status === "rejected") {
+    errors.push(toErrorMessage(hexResult.reason));
+  }
+  if (ffmpegResult.status === "rejected") {
+    errors.push(toErrorMessage(ffmpegResult.reason));
+  }
+
+  if (hexBinaryPath !== null) {
+    try {
+      const daemon = await ensureDaemon(state, hexBinaryPath, callerSignal);
+      daemonPid = daemon.endpoint.pid;
+      const [health, { catalog, hexPrefs }] = await Promise.all([
+        daemon.client.health(callerSignal),
+        loadCatalogAndPrefs(state, daemon, callerSignal),
+      ]);
+      hexVersion = health.version;
+      installedModels = catalog.filter(isReadyHexModel).map((m) => m.id);
+      const resolved = resolveTargetModel({
+        configuredModel: settings.model,
+        configuredLanguage: settings.language,
+        hexPrefs,
+        catalog,
+      });
+      selectedModel = resolved.model.id;
+      selectedLanguage = resolved.language;
+    } catch (error) {
+      errors.push(toErrorMessage(error));
+    }
+  }
+
+  return {
+    ready: errors.length === 0,
+    message: errors.length > 0 ? errors.join("; ") : null,
+    hexBinaryPath,
+    ffmpegBinaryPath,
+    hexVersion,
+    daemonPid,
+    selectedModel,
+    selectedLanguage,
+    installedModels,
+  };
+}
+
+/**
+ * Stops any starting or active daemon and awaits all in-flight child teardowns.
+ */
+async function stopAllDaemons(state: SupervisorState): Promise<void> {
+  const current = state.daemonState;
+  if (current.kind === "starting") {
+    current.controller.abort();
+    const started = await current.promise.catch(() => null);
+    if (started) {
+      await stopDaemon(state, started);
+    }
+  } else if (current.kind === "ready") {
+    await stopDaemon(state, current.daemon);
+  }
+  if (state.stopping.size > 0) {
+    await Promise.allSettled([...state.stopping]);
+  }
+}
+
+/**
+ * Lists all Hex catalog models along with the resolved active selection if an
+ * installed verified model matches current settings.
+ */
+async function listDaemonModels(
+  state: SupervisorState,
+  settings: HexVoiceRuntimeSettings,
+  callerSignal?: AbortSignal,
+): Promise<{
+  readonly models: readonly HexModelInfo[];
+  readonly selected: ResolvedHexModel | null;
+}> {
+  const hexPath = await resolveHexBinary(settings.hexBinaryPath);
+  const daemon = await ensureDaemon(state, hexPath, callerSignal);
+  const { catalog, hexPrefs } = await loadCatalogAndPrefs(
+    state,
+    daemon,
+    callerSignal,
+  );
+  let selected: ResolvedHexModel | null = null;
+  try {
+    selected = resolveTargetModel({
+      configuredModel: settings.model,
+      configuredLanguage: settings.language,
+      hexPrefs,
+      catalog,
+    });
+  } catch {
+    selected = null;
+  }
+  return { models: catalog, selected };
+}
+
+/**
+ * Loads the active installed Hex model into Metal memory under the serialized
+ * work queue.
+ */
+function runPrewarm(
+  state: SupervisorState,
+  settings: HexVoiceRuntimeSettings,
+  callerSignal?: AbortSignal,
+): Promise<ResolvedHexModel> {
+  return serializeWork(state, callerSignal, async () => {
+    const hexPath = await resolveHexBinary(settings.hexBinaryPath);
+    const { daemon, resolved } = await resolveDaemonTarget(
+      state,
+      hexPath,
+      settings,
+      callerSignal,
+    );
+    const startedAt = Date.now();
+    await runWithDaemonRecovery(state, daemon, callerSignal, () =>
+      daemon.client.prepareModel(
+        resolved.model.id,
+        resolved.language,
+        callerSignal,
+      ),
+    );
+    state.logger.info(
+      `Prewarmed Hex model=${resolved.model.id} language=${resolved.language} elapsedMs=${Date.now() - startedAt}`,
+    );
+    return resolved;
+  });
+}
+
+/**
+ * Validates and transcodes a clip outside the Metal queue, then transcribes it
+ * against the warm embedded Hex daemon with automatic crash/timeout recovery.
  */
 async function runTranscription(
   state: SupervisorState,
@@ -362,57 +707,46 @@ async function runTranscription(
   callerSignal?: AbortSignal,
 ): Promise<string> {
   const startedAt = Date.now();
+  assertNotAborted(state.disposeController.signal, callerSignal);
+  const combinedSignal = combineWithDispose(
+    state.disposeController.signal,
+    callerSignal,
+  );
   const [hexPath, ffmpegPath] = await Promise.all([
     resolveHexBinary(settings.hexBinaryPath),
     resolveFfmpegBinary(settings.ffmpegBinaryPath),
   ]);
+  // Stage and decode before entering the Metal queue so invalid clips fail fast
+  // and ffmpeg overlaps cold daemon startup or model prewarming.
   const { wav, input } = await transcodeToWav(audio, {
     ffmpegPath,
-    signal: callerSignal,
-    spawnImpl: state.spawnImpl,
-  });
-  const daemon = await ensureDaemon(state, hexPath, callerSignal);
-  const { resolved } = await resolveDaemonModel(
-    state,
-    daemon,
-    settings,
-    callerSignal,
-  );
-  const query = new URLSearchParams({
-    model: resolved.model.id,
-    language: resolved.language,
+    signal: combinedSignal,
   });
 
-  try {
-    const response = await requestHex(
-      state.fetchImpl,
-      daemon,
-      `/transcriptions?${query}`,
-      {
-        method: "POST",
-        contentType: WAV_MIME_TYPE,
-        body: toExactArrayBuffer(wav),
-        timeoutMs: HEX_TRANSCRIBE_TIMEOUT_MS,
-        callerSignal,
-      },
+  return serializeWork(state, callerSignal, async () => {
+    const { daemon, resolved } = await resolveDaemonTarget(
+      state,
+      hexPath,
+      settings,
+      callerSignal,
     );
-    const decoded = decodeTranscriptionResponse(
-      await readBoundedJson(response, callerSignal),
+    const decoded = await runWithDaemonRecovery(
+      state,
+      daemon,
+      callerSignal,
+      () =>
+        daemon.client.transcribe(
+          wav,
+          resolved.model.id,
+          resolved.language,
+          callerSignal,
+        ),
     );
     state.logger.info(
       `Transcribed clip format=${input.extension} inputBytes=${input.bytes} wavBytes=${wav.byteLength} model=${resolved.model.id} audioMs=${Math.round(decoded.durationMs)} elapsedMs=${Date.now() - startedAt}`,
     );
     return decoded.transcript.trim();
-  } catch (error) {
-    // Socket cancellation alone cannot interrupt native Metal inference; recycle the helper.
-    if (
-      isAbortError(error, callerSignal) ||
-      (error instanceof HexVoiceError && error.code === "service_exited")
-    ) {
-      await stopDaemon(state, daemon);
-    }
-    throw error;
-  }
+  });
 }
 
 /**
@@ -421,16 +755,13 @@ async function runTranscription(
  */
 export function createHexServiceManager(deps: HexServiceDeps) {
   const state: SupervisorState = {
-    active: null,
-    starting: null,
+    daemonState: { kind: "idle" },
     workQueue: Promise.resolve(),
+    stopping: new Set(),
     disposeController: new AbortController(),
     logger: deps.logger,
-    spawnImpl: deps.spawnImpl ?? spawn,
-    fetchImpl: deps.fetchImpl ?? globalThis.fetch,
     readHexPrefs: deps.readHexPrefs ?? (() => readHexUserPreferences()),
     hexArgs: deps.hexArgs ?? HEX_EMBEDDED_ARGS,
-    startupTimeoutMs: deps.startupTimeoutMs ?? HEX_STARTUP_TIMEOUT_MS,
   };
 
   return {
@@ -438,63 +769,25 @@ export function createHexServiceManager(deps: HexServiceDeps) {
       settings: HexVoiceRuntimeSettings,
       callerSignal?: AbortSignal,
     ) => readStatusReport(state, settings, callerSignal),
-
-    listModels: async (
+    listModels: (
       settings: HexVoiceRuntimeSettings,
       callerSignal?: AbortSignal,
-    ) => {
-      const hexPath = await resolveHexBinary(settings.hexBinaryPath);
-      const daemon = await ensureDaemon(state, hexPath, callerSignal);
-      const [models, hexPrefs] = await Promise.all([
-        fetchHexCatalog(state.fetchImpl, daemon, callerSignal),
-        state.readHexPrefs(),
-      ]);
-      let selected: ResolvedHexModel | null = null;
-      try {
-        selected = resolveTargetModel({
-          configuredModel: settings.model,
-          configuredLanguage: settings.language,
-          hexPrefs,
-          catalog: models,
-        });
-      } catch {
-        selected = null;
-      }
-      return { models, selected };
-    },
-
+    ) => listDaemonModels(state, settings, callerSignal),
     prewarm: (settings: HexVoiceRuntimeSettings, callerSignal?: AbortSignal) =>
-      serializeWork(state, () => runPrewarm(state, settings, callerSignal)),
-
+      runPrewarm(state, settings, callerSignal),
     transcribe: (
       audio: File,
       settings: HexVoiceRuntimeSettings,
       callerSignal?: AbortSignal,
-    ) =>
-      serializeWork(state, () =>
-        runTranscription(state, audio, settings, callerSignal),
-      ),
-
-    restart: async (): Promise<void> => {
-      if (state.active) {
-        await stopDaemon(state, state.active);
-      }
-    },
-
+    ) => runTranscription(state, audio, settings, callerSignal),
+    restart: () => stopAllDaemons(state),
     dispose: async (): Promise<void> => {
       state.disposeController.abort(
         new HexVoiceError("service_exited", "Hex Voice plugin disposed"),
       );
-      const pending = state.starting;
-      if (pending) {
-        const started = await pending.catch(() => null);
-        if (started) {
-          await stopDaemon(state, started);
-        }
-      }
-      if (state.active) {
-        await stopDaemon(state, state.active);
-      }
+      await state.workQueue.catch(() => undefined);
+      await stopAllDaemons(state);
+      state.daemonState = { kind: "disposed" };
     },
   };
 }

@@ -2,9 +2,10 @@
  * Audio boundary validation and `ffmpeg` transcoding to 16 kHz mono PCM WAV.
  *
  * Stages both the input clip and WAV output inside an owner-only per-request
- * temporary directory so (1) non-fragmented iOS `audio/mp4` clips seek cleanly
- * and (2) `ffmpeg` writes exact RIFF/data chunk sizes instead of streaming
- * `0xFFFFFFFF` placeholder lengths that Hex's WAV parser rejects.
+ * temporary directory so non-fragmented iOS `audio/mp4` clips seek cleanly and
+ * `ffmpeg` writes exact RIFF/data lengths for Hex's WAV parser. Restricts
+ * `ffmpeg` to local file protocol and audio container demuxers only, and awaits
+ * child exit before removing the temp directory.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -17,15 +18,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import {
   ALLOWED_AUDIO_EXTENSIONS,
   AUDIO_EXTENSION_BY_MIME,
   FFMPEG_CHANNELS,
   FFMPEG_CODEC,
+  FFMPEG_FORMAT_WHITELIST,
   FFMPEG_OUTPUT_FORMAT,
+  FFMPEG_PROTOCOL_WHITELIST,
   FFMPEG_SAMPLE_RATE,
   FFMPEG_TIMEOUT_MS,
+  GENERIC_BINARY_MIME,
   MAX_AUDIO_INPUT_BYTES,
   MAX_STDERR_BYTES,
   MAX_TRANSCODED_WAV_BYTES,
@@ -46,13 +50,18 @@ export interface ValidatedAudioInput {
 export interface TranscodeToWavOptions {
   readonly ffmpegPath: string;
   readonly signal?: AbortSignal;
-  readonly timeoutMs?: number;
-  readonly spawnImpl?: typeof spawn;
 }
+
+const ANSI_ESCAPE_PATTERN = new RegExp(
+  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
+  "g",
+);
+const CONTROL_STRIP_PATTERN = /[\p{Cc}]/gu;
 
 /**
  * Validates size and container format at the trust boundary before touching
- * disk or spawning `ffmpeg`.
+ * disk or spawning `ffmpeg`. Falls back to the filename extension only when the
+ * MIME type is absent or generic (`application/octet-stream`).
  */
 export function validateAudioInput(audio: File): ValidatedAudioInput {
   if (audio.size <= 0) {
@@ -75,13 +84,15 @@ export function validateAudioInput(audio: File): ValidatedAudioInput {
     };
   }
 
-  const fileExtension = audio.name.split(".").pop()?.trim().toLowerCase() ?? "";
-  if (ALLOWED_AUDIO_EXTENSIONS.has(fileExtension)) {
-    return {
-      extension: fileExtension,
-      mimeType: normalizedMime || `audio/${fileExtension}`,
-      bytes: audio.size,
-    };
+  if (normalizedMime === "" || normalizedMime === GENERIC_BINARY_MIME) {
+    const ext = extname(audio.name).slice(1).trim().toLowerCase();
+    if (ext.length > 0 && ALLOWED_AUDIO_EXTENSIONS.has(ext)) {
+      return {
+        extension: ext,
+        mimeType: `audio/${ext}`,
+        bytes: audio.size,
+      };
+    }
   }
 
   throw new HexVoiceError(
@@ -117,25 +128,28 @@ function assertValidWavBuffer(wav: Uint8Array): void {
 }
 
 /**
- * Strips temporary directory paths and control characters from `ffmpeg` stderr
- * so caller-facing errors stay concise and never expose host filesystem paths.
+ * Strips temporary directory paths, ANSI escapes, and C0/DEL control characters
+ * from `ffmpeg` stderr so caller-facing errors stay safe and concise.
  */
 function sanitizeFfmpegError(
   stderrChunks: readonly Buffer[],
   tempDir: string,
 ): string {
-  const raw = Buffer.concat(stderrChunks)
+  return Buffer.concat(stderrChunks)
     .toString("utf8")
     .split(tempDir)
     .join("<temp>")
+    .replace(ANSI_ESCAPE_PATTERN, "")
+    .replace(CONTROL_STRIP_PATTERN, " ")
     .replace(/\s+/g, " ")
-    .trim();
-  return raw.slice(0, 200);
+    .trim()
+    .slice(0, 200);
 }
 
 /**
- * Waits for `ffmpeg` to exit within its timeout budget, capturing bounded
- * stderr diagnostics and enforcing caller cancellation.
+ * Waits for `ffmpeg` to exit within its timeout budget, detaching all stream
+ * and process listeners on every outcome. Teardown of a still-running child is
+ * awaited by the caller's `finally` block before removing `tempDir`.
  */
 function waitForFfmpeg(
   child: ChildProcess,
@@ -150,19 +164,54 @@ function waitForFfmpeg(
     let stderrBytes = 0;
     let settled = false;
 
+    const onStderr = (chunk: Buffer): void => {
+      if (stderrBytes >= MAX_STDERR_BYTES) return;
+      const slice = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.byteLength;
+    };
     const cleanup = (): void => {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
+      child.stderr?.off("data", onStderr);
+      child.off("error", onError);
+      child.off("close", onClose);
     };
     const fail = (error: HexVoiceError): void => {
       if (settled) return;
       settled = true;
       cleanup();
-      void stopChildProcess(child);
       reject(error);
     };
     const onAbort = (): void => {
       fail(new HexVoiceError("cancelled", "Audio transcoding was cancelled"));
+    };
+    const onError = (cause: Error): void => {
+      fail(
+        new HexVoiceError("transcode_failed", "Failed to start ffmpeg", {
+          cause,
+        }),
+      );
+    };
+    const onClose = (
+      code: number | null,
+      exitSignal: NodeJS.Signals | null,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code !== 0) {
+        const detail = sanitizeFfmpegError(stderrChunks, options.tempDir);
+        const suffix = detail.length > 0 ? `: ${detail}` : "";
+        reject(
+          new HexVoiceError(
+            "transcode_failed",
+            `ffmpeg exited with ${code ?? exitSignal ?? "error"}${suffix}`,
+          ),
+        );
+        return;
+      }
+      resolve();
     };
 
     const timer = setTimeout(() => {
@@ -180,68 +229,48 @@ function waitForFfmpeg(
       return;
     }
     options.signal?.addEventListener("abort", onAbort, { once: true });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes >= MAX_STDERR_BYTES) return;
-      const slice = chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes);
-      stderrChunks.push(slice);
-      stderrBytes += slice.byteLength;
-    });
-    child.once("error", (cause) =>
-      fail(
-        new HexVoiceError("transcode_failed", "Failed to start ffmpeg", {
-          cause,
-        }),
-      ),
-    );
-    child.once("close", (code, exitSignal) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (code !== 0) {
-        const detail = sanitizeFfmpegError(stderrChunks, options.tempDir);
-        const suffix = detail.length > 0 ? `: ${detail}` : "";
-        reject(
-          new HexVoiceError(
-            "transcode_failed",
-            `ffmpeg exited with ${code ?? exitSignal ?? "error"}${suffix}`,
-          ),
-        );
-        return;
-      }
-      resolve();
-    });
+    child.stderr?.on("data", onStderr);
+    child.once("error", onError);
+    child.once("close", onClose);
   });
 }
 
 /**
- * Transcodes any validated browser or mobile audio recording into a clean,
- * seekable 16 kHz mono 16-bit PCM WAV buffer suitable for Hex's `/transcriptions`
- * endpoint.
+ * Copies a `Buffer` into an exact standalone `ArrayBuffer` matching its byte
+ * length so `fetch` transmits only the WAV bytes without pooled slab memory.
+ */
+function toStandaloneArrayBuffer(buffer: Buffer): ArrayBuffer {
+  const copy = new Uint8Array(buffer.byteLength);
+  copy.set(buffer);
+  return copy.buffer;
+}
+
+/**
+ * Transcodes a validated browser or mobile audio clip into a seekable 16 kHz
+ * mono 16-bit PCM WAV `ArrayBuffer` ready for Hex's `/transcriptions` endpoint.
  */
 export async function transcodeToWav(
   audio: File,
   options: TranscodeToWavOptions,
 ): Promise<{
-  readonly wav: Uint8Array;
+  readonly wav: ArrayBuffer;
   readonly input: ValidatedAudioInput;
 }> {
   if (options.signal?.aborted) {
     throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
   }
   const input = validateAudioInput(audio);
-  const timeoutMs = options.timeoutMs ?? FFMPEG_TIMEOUT_MS;
-  const spawnImpl = options.spawnImpl ?? spawn;
-
   const tempDir = await mkdtemp(join(tmpdir(), TEMP_DIR_PREFIX));
-  await chmod(tempDir, TEMP_DIR_MODE);
-  const inputPath = join(tempDir, `clip.${input.extension}`);
-  const outputPath = join(tempDir, "output.wav");
+  let child: ChildProcess | null = null;
 
   try {
+    await chmod(tempDir, TEMP_DIR_MODE);
+    const inputPath = join(tempDir, `clip.${input.extension}`);
+    const outputPath = join(tempDir, "output.wav");
     const rawBytes = new Uint8Array(await audio.arrayBuffer());
     await writeFile(inputPath, rawBytes, { mode: TEMP_FILE_MODE });
-    const child = spawnImpl(
+
+    child = spawn(
       options.ffmpegPath,
       [
         "-y",
@@ -249,6 +278,10 @@ export async function transcodeToWav(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-protocol_whitelist",
+        FFMPEG_PROTOCOL_WHITELIST,
+        "-format_whitelist",
+        FFMPEG_FORMAT_WHITELIST,
         "-i",
         inputPath,
         "-vn",
@@ -271,7 +304,11 @@ export async function transcodeToWav(
         shell: false,
       },
     );
-    await waitForFfmpeg(child, { timeoutMs, tempDir, signal: options.signal });
+    await waitForFfmpeg(child, {
+      timeoutMs: FFMPEG_TIMEOUT_MS,
+      tempDir,
+      signal: options.signal,
+    });
 
     const outStat = await stat(outputPath);
     if (outStat.size > MAX_TRANSCODED_WAV_BYTES) {
@@ -281,9 +318,8 @@ export async function transcodeToWav(
       );
     }
     const buf = await readFile(outputPath);
-    const wav = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    assertValidWavBuffer(wav);
-    return { wav, input };
+    assertValidWavBuffer(buf);
+    return { wav: toStandaloneArrayBuffer(buf), input };
   } catch (cause) {
     if (cause instanceof HexVoiceError) {
       throw cause;
@@ -299,6 +335,9 @@ export async function transcodeToWav(
       { cause },
     );
   } finally {
+    if (child !== null) {
+      await stopChildProcess(child);
+    }
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }

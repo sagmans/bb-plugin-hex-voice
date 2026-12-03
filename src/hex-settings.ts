@@ -2,14 +2,15 @@
  * Read-only loader for Hex's own user settings file.
  *
  * Allows `model: "auto"` and `language: "auto"` to follow the model and
- * language the user already chose in Hex.app without coupling to Hex GUI state.
+ * language already configured in Hex.app, tolerating nullable Option fields
+ * independently so one unset field never discards the other.
  */
 
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { MAX_HEX_SETTINGS_BYTES } from "./constants.ts";
+import { CONTROL_CHAR_PATTERN, MAX_HEX_SETTINGS_BYTES } from "./constants.ts";
 
 export interface HexUserPreferences {
   readonly model: string | null;
@@ -21,14 +22,31 @@ const EMPTY_PREFERENCES: HexUserPreferences = {
   language: null,
 };
 
+const optionalNullableString = z.string().nullable().optional();
+
 const hexSettingsSchema = z.object({
   transcription: z
     .object({
-      model: z.string().trim().min(1).optional(),
-      language: z.string().trim().min(1).optional(),
+      model: optionalNullableString,
+      language: optionalNullableString,
     })
+    .nullable()
     .optional(),
 });
+
+/**
+ * Normalizes an optional nullable Hex string preference into a trimmed non-empty
+ * string or `null`.
+ */
+function normalizeOptionalText(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 /**
  * Computes Hex's platform Application Support directory matching Anomaly's Hex
@@ -40,7 +58,11 @@ export function resolveHexSupportDir(
   homeDir = homedir(),
 ): string {
   const override = env.HEX_APPLICATION_SUPPORT_DIR?.trim();
-  if (override && isAbsolute(override) && !override.includes("\0")) {
+  if (
+    override &&
+    isAbsolute(override) &&
+    !CONTROL_CHAR_PATTERN.test(override)
+  ) {
     return override;
   }
   if (platform === "darwin") {
@@ -62,8 +84,7 @@ export function resolveHexSupportDir(
 
 /**
  * Reads Hex's persisted transcription model and language preferences if present.
- * Missing, oversized, or malformed files return empty preferences so plugin
- * operation degrades cleanly to catalog discovery.
+ * Missing, oversized, or malformed files degrade cleanly to empty preferences.
  */
 export async function readHexUserPreferences(
   supportDir = resolveHexSupportDir(),
@@ -76,12 +97,12 @@ export async function readHexUserPreferences(
     }
     const raw = await readFile(settingsPath, "utf8");
     const parsed = hexSettingsSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success || parsed.data.transcription === undefined) {
+    if (!parsed.success || !parsed.data.transcription) {
       return EMPTY_PREFERENCES;
     }
     return {
-      model: parsed.data.transcription.model ?? null,
-      language: parsed.data.transcription.language ?? null,
+      model: normalizeOptionalText(parsed.data.transcription.model),
+      language: normalizeOptionalText(parsed.data.transcription.language),
     };
   } catch {
     return EMPTY_PREFERENCES;
