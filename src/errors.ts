@@ -63,7 +63,7 @@ export function toErrorMessage(error: unknown): string {
 }
 
 /**
- * Classifies explicit caller cancellations across Node fetch and subprocess
+ * Classifies explicit caller cancellations across Node HTTP and subprocess
  * APIs (distinct from operation timeouts and daemon exits).
  */
 export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -74,4 +74,68 @@ export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
     return error.code === "cancelled";
   }
   return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * Combines a mandatory lifecycle signal with an optional caller signal so
+ * operations react to either termination source without manual listener wiring.
+ */
+export function combineSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): AbortSignal {
+  return secondary ? AbortSignal.any([primary, secondary]) : primary;
+}
+
+/**
+ * Builds the canonical abort failure, distinguishing plugin disposal
+ * (`"service_exited"`) from caller cancellation (`"cancelled"`).
+ */
+function createAbortError(disposeSignal: AbortSignal): HexVoiceError {
+  return disposeSignal.aborted
+    ? new HexVoiceError("service_exited", "Hex Voice plugin is disposed")
+    : new HexVoiceError("cancelled", "Hex request was cancelled");
+}
+
+/**
+ * Throws a typed disposal or cancellation error immediately if either signal
+ * has already fired.
+ */
+export function assertNotAborted(
+  disposeSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): void {
+  if (disposeSignal.aborted || callerSignal?.aborted) {
+    throw createAbortError(disposeSignal);
+  }
+}
+
+/**
+ * Races `promise` against disposal and an optional caller `AbortSignal`,
+ * classifying disposal as `"service_exited"` and caller aborts as `"cancelled"`.
+ */
+export function raceWithSignals<T>(
+  promise: Promise<T>,
+  disposeSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): Promise<T> {
+  assertNotAborted(disposeSignal, callerSignal);
+  const combined = combineSignals(disposeSignal, callerSignal);
+
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(disposeSignal));
+    };
+    combined.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        combined.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        combined.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }

@@ -12,12 +12,19 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { resolveFfmpegBinary, resolveHexBinary } from "../src/binaries.ts";
+import {
+  isValidExecutableOverridePath,
+  resolveFfmpegBinary,
+  resolveHexBinary,
+} from "../src/binaries.ts";
 import { DEFAULT_HEX_CANDIDATES } from "../src/constants.ts";
 import { HexVoiceError } from "../src/errors.ts";
+import { createHexClient } from "../src/hex-client.ts";
 import {
   decodeModelsResponse,
   decodeReadyHandshake,
@@ -27,7 +34,10 @@ import {
   createHexServiceManager,
   type HexVoiceLogger,
 } from "../src/hex-service.ts";
-import { readHexUserPreferences } from "../src/hex-settings.ts";
+import {
+  readHexUserPreferences,
+  resolveHexSupportDir,
+} from "../src/hex-settings.ts";
 import {
   defineHexVoiceSettings,
   type HexVoiceRuntimeSettings,
@@ -227,6 +237,79 @@ async function checkPrefsAndAudioBoundaries(): Promise<void> {
     (err: unknown) =>
       err instanceof HexVoiceError && err.code === "invalid_setting",
   );
+
+  // Guard against stateful `/g` regex regression across repeated `.test()` calls.
+  assert.equal(isValidExecutableOverridePath("/tmp/a\nb"), false);
+  assert.equal(isValidExecutableOverridePath("/tmp/a\nb"), false);
+  assert.equal(
+    resolveHexSupportDir(
+      {
+        HEX_APPLICATION_SUPPORT_DIR: "/longer/bad/path/\n",
+        XDG_DATA_HOME: "/a\nb",
+      },
+      "linux",
+      "/home/u",
+    ),
+    "/home/u/.local/share/hex",
+  );
+}
+
+/**
+ * Verifies direct loopback HTTP ignores `HTTP_PROXY` even when
+ * `NODE_USE_ENV_PROXY=1` and refuses 3xx HTTP redirects.
+ */
+async function checkLoopbackClientIsolation(): Promise<void> {
+  const loopbackServer = createServer((req, res) => {
+    if (req.url === "/health" && req.headers.authorization === "Bearer tok") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ version: "3.4.0-direct", apiVersion: "2" }));
+      return;
+    }
+    res.writeHead(302, { location: "http://example.com/" });
+    res.end();
+  });
+  await new Promise<void>((resolveListen) =>
+    loopbackServer.listen(0, "127.0.0.1", resolveListen),
+  );
+  const savedProxy = process.env.HTTP_PROXY;
+  const savedUseProxy = process.env.NODE_USE_ENV_PROXY;
+  try {
+    const { port } = loopbackServer.address() as AddressInfo;
+    process.env.HTTP_PROXY = "http://127.0.0.1:1";
+    process.env.NODE_USE_ENV_PROXY = "1";
+    const endpoint = decodeReadyHandshake(
+      JSON.stringify({
+        type: "ready",
+        url: `http://127.0.0.1:${port}`,
+        token: "tok",
+        apiVersion: "2",
+        pid: process.pid,
+      }),
+      process.pid,
+    );
+    const client = createHexClient(endpoint, new AbortController().signal);
+    const health = await client.health();
+    assert.equal(health.version, "3.4.0-direct");
+    await assert.rejects(
+      () => client.models(),
+      (err: unknown) =>
+        err instanceof HexVoiceError && err.code === "request_failed",
+    );
+  } finally {
+    if (savedProxy === undefined) {
+      delete process.env.HTTP_PROXY;
+    } else {
+      process.env.HTTP_PROXY = savedProxy;
+    }
+    if (savedUseProxy === undefined) {
+      delete process.env.NODE_USE_ENV_PROXY;
+    } else {
+      process.env.NODE_USE_ENV_PROXY = savedUseProxy;
+    }
+    await new Promise<void>((resolveClose) =>
+      loopbackServer.close(() => resolveClose()),
+    );
+  }
 }
 
 /**
@@ -313,14 +396,15 @@ async function checkSupervisorLifecycle(
     assert.ok(typeof firstPid === "number" && firstPid > 0);
     await manager.prewarm(settings);
 
-    // Start slow T1, queue T2 + T3, abort T2, and confirm T3 does not jump ahead of T1.
+    // Start slow T1, enqueue T2 + T3 directly into serializeWork via prewarm,
+    // abort T2 while queued, and confirm T3 remains blocked until T1 releases the mutex.
     const t1Abort = new AbortController();
     const t2Abort = new AbortController();
     let t3Settled = false;
     const t1 = manager.transcribe(mp4File, settings, t1Abort.signal);
     await waitForMarkerFile(markerPath);
-    const t2 = manager.transcribe(webmFile, settings, t2Abort.signal);
-    const t3 = manager.transcribe(webmFile, settings).then((value) => {
+    const t2 = manager.prewarm(settings, t2Abort.signal);
+    const t3 = manager.prewarm(settings).then((value) => {
       t3Settled = true;
       return value;
     });
@@ -337,25 +421,41 @@ async function checkSupervisorLifecycle(
       "queued T3 must remain blocked while T1 holds the Metal mutex",
     );
 
-    // Cancel T1, verify PID recycle, and confirm T3 succeeds cleanly on the new daemon.
+    // Cancel T1, verify PID recycle, and confirm T3 + follow-up transcription succeed on the new daemon.
     t1Abort.abort();
     await assert.rejects(
       () => t1,
       (err: unknown) =>
         err instanceof HexVoiceError && err.code === "cancelled",
     );
-    const t3Transcript = await t3;
-    assert.match(t3Transcript, /^mock:parakeet_unified_en:en:\d+$/);
+    const t3Resolved = await t3;
+    assert.equal(t3Resolved.model.id, "parakeet_unified_en");
+    const followUp = await manager.transcribe(webmFile, settings);
+    assert.match(followUp, /^mock:parakeet_unified_en:en:\d+$/);
     const afterStatus = await manager.getStatus(settings);
     assert.notEqual(afterStatus.daemonPid, firstPid);
   } finally {
     await manager.dispose();
     await rm(markerDir, { recursive: true, force: true });
   }
+}
 
-  // Verify dispose() aborts an in-flight slow request promptly instead of stalling 10s.
+/**
+ * Verifies `dispose()` aborts an in-flight slow request promptly rather than
+ * waiting for its 10-second inference delay.
+ */
+async function checkFastDispose(
+  ffmpegPath: string,
+  mp4File: File,
+): Promise<void> {
   const disposeDir = await mkdtemp(join(tmpdir(), "bb-hex-dispose-"));
   const disposeMarker = join(disposeDir, "in-flight");
+  const settings: HexVoiceRuntimeSettings = {
+    hexBinaryPath: process.execPath,
+    ffmpegBinaryPath: ffmpegPath,
+    model: "auto",
+    language: "auto",
+  };
   const fastManager = createHexServiceManager({
     logger: SILENT_LOGGER,
     hexArgs: [MOCK_SERVER_SCRIPT, "--slow-marker", disposeMarker],
@@ -445,9 +545,11 @@ async function checkLiveLocalHex(ffmpegPath: string): Promise<void> {
 async function main(): Promise<void> {
   await checkProtocolAndSettings();
   await checkPrefsAndAudioBoundaries();
+  await checkLoopbackClientIsolation();
   const ffmpegPath = await resolveFfmpegBinary("");
   const { mp4File, webmFile } = await checkFfmpegTranscoding(ffmpegPath);
   await checkSupervisorLifecycle(ffmpegPath, mp4File, webmFile);
+  await checkFastDispose(ffmpegPath, mp4File);
   await checkLiveLocalHex(ffmpegPath);
   console.log("All Hex Voice smoke scenarios passed.");
 }

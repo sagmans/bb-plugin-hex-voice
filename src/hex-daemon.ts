@@ -3,9 +3,8 @@
  *
  * Enforces an explicit four-state machine (`idle | starting | ready | stopping`)
  * so at most one Hex child process ever exists or holds Metal weights at once.
- * Startup and teardown lifetimes belong exclusively to this controller; callers
- * race waiting on transitions against their own `AbortSignal` without poisoning
- * sibling requests.
+ * Encapsulates child processes, abort controllers, and bearer tokens inside
+ * this module, exposing only a narrow `DaemonHandle` to callers.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -14,7 +13,7 @@ import {
   HEX_STARTUP_TIMEOUT_MS,
   MAX_HEX_HANDSHAKE_LINE_BYTES,
 } from "./constants.ts";
-import { HexVoiceError } from "./errors.ts";
+import { assertNotAborted, HexVoiceError, raceWithSignals } from "./errors.ts";
 import { createHexClient, type HexClient } from "./hex-client.ts";
 import { decodeReadyHandshake, type HexEndpoint } from "./hex-protocol.ts";
 import { stopChildProcess } from "./process-stop.ts";
@@ -25,12 +24,18 @@ export interface DaemonLogger {
   error(message: string): void;
 }
 
-export interface ActiveDaemon {
+export interface DaemonHandle {
+  readonly pid: number;
+  readonly client: HexClient;
+  readonly stop: () => Promise<void>;
+}
+
+interface ManagedDaemon {
   readonly binaryPath: string;
   readonly child: ChildProcess;
   readonly endpoint: HexEndpoint;
   readonly lifetime: AbortController;
-  readonly client: HexClient;
+  readonly handle: DaemonHandle;
 }
 
 type DaemonState =
@@ -39,12 +44,12 @@ type DaemonState =
       readonly kind: "starting";
       readonly binaryPath: string;
       readonly controller: AbortController;
-      readonly promise: Promise<ActiveDaemon>;
+      readonly promise: Promise<ManagedDaemon>;
     }
-  | { readonly kind: "ready"; readonly daemon: ActiveDaemon }
+  | { readonly kind: "ready"; readonly daemon: ManagedDaemon }
   | {
       readonly kind: "stopping";
-      readonly daemon: ActiveDaemon;
+      readonly daemon: ManagedDaemon;
       readonly promise: Promise<void>;
     };
 
@@ -59,58 +64,6 @@ interface ControllerInternal {
   readonly logger: DaemonLogger;
   readonly disposeSignal: AbortSignal;
   readonly hexArgs: readonly string[];
-}
-
-/**
- * Throws a typed disposal or cancellation error immediately if either signal
- * has already fired.
- */
-export function assertNotAborted(
-  disposeSignal: AbortSignal,
-  callerSignal?: AbortSignal,
-): void {
-  if (disposeSignal.aborted) {
-    throw new HexVoiceError("service_exited", "Hex Voice plugin is disposed");
-  }
-  if (callerSignal?.aborted) {
-    throw new HexVoiceError("cancelled", "Hex request was cancelled");
-  }
-}
-
-/**
- * Races `promise` against disposal and an optional caller `AbortSignal`,
- * classifying disposal as `"service_exited"` and caller aborts as `"cancelled"`.
- */
-export function raceWithSignals<T>(
-  promise: Promise<T>,
-  disposeSignal: AbortSignal,
-  callerSignal?: AbortSignal,
-): Promise<T> {
-  assertNotAborted(disposeSignal, callerSignal);
-  const combined = callerSignal
-    ? AbortSignal.any([disposeSignal, callerSignal])
-    : disposeSignal;
-
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(
-        disposeSignal.aborted
-          ? new HexVoiceError("service_exited", "Hex Voice plugin is disposed")
-          : new HexVoiceError("cancelled", "Hex request was cancelled"),
-      );
-    };
-    combined.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        combined.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        combined.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 /**
@@ -209,39 +162,45 @@ function readReadyLine(
 }
 
 /**
- * Transitions a `ready` daemon to `stopping`, deduplicating concurrent stop
- * calls on the same daemon and returning to `idle` only after the child exits.
+ * Transitions a `ready` daemon to `stopping` before aborting its lifetime
+ * signal or closing stdin, so observers never see a torn `ready + aborted`
+ * state. Deduplicates concurrent stops and returns to `idle` only after exit.
  */
 function stopDaemon(
   ctrl: ControllerInternal,
-  target: ActiveDaemon,
+  target: ManagedDaemon,
 ): Promise<void> {
   if (ctrl.state.kind === "stopping" && ctrl.state.daemon === target) {
     return ctrl.state.promise;
   }
-  if (!target.lifetime.signal.aborted) {
-    target.lifetime.abort();
-  }
-  const promise = stopChildProcess(target.child, { closeStdin: true }).finally(
-    () => {
-      if (ctrl.state.kind === "stopping" && ctrl.state.daemon === target) {
-        ctrl.state = { kind: "idle" };
-      }
-    },
-  );
+
+  let finishStop: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    finishStop = resolve;
+  });
   if (ctrl.state.kind === "ready" && ctrl.state.daemon === target) {
     ctrl.state = { kind: "stopping", daemon: target, promise };
   }
+
+  if (!target.lifetime.signal.aborted) {
+    target.lifetime.abort();
+  }
+  void stopChildProcess(target.child, { closeStdin: true }).finally(() => {
+    if (ctrl.state.kind === "stopping" && ctrl.state.daemon === target) {
+      ctrl.state = { kind: "idle" };
+    }
+    finishStop();
+  });
   return promise;
 }
 
 /**
- * Attaches unexpected-exit handling to a live `ready` daemon so crashes abort
- * in-flight requests and return the controller to `idle`.
+ * Attaches unexpected-exit handling to a live `ready` daemon so crashes return
+ * the controller to `idle` before aborting in-flight requests.
  */
 function attachExitHandler(
   ctrl: ControllerInternal,
-  daemon: ActiveDaemon,
+  daemon: ManagedDaemon,
 ): void {
   daemon.child.once("exit", (code, exitSignal) => {
     if (ctrl.state.kind === "ready" && ctrl.state.daemon === daemon) {
@@ -265,7 +224,7 @@ async function launchDaemon(
   ctrl: ControllerInternal,
   binaryPath: string,
   startController: AbortController,
-): Promise<ActiveDaemon> {
+): Promise<ManagedDaemon> {
   const startSignal = AbortSignal.any([
     ctrl.disposeSignal,
     startController.signal,
@@ -316,12 +275,17 @@ async function launchDaemon(
 
     child.stdout?.resume();
     const lifetime = new AbortController();
-    const daemon: ActiveDaemon = {
+    const client = createHexClient(endpoint, lifetime.signal);
+    const daemon: ManagedDaemon = {
       binaryPath,
       child,
       endpoint,
       lifetime,
-      client: createHexClient(endpoint, lifetime.signal),
+      handle: {
+        pid: endpoint.pid,
+        client,
+        stop: () => stopDaemon(ctrl, daemon),
+      },
     };
     attachExitHandler(ctrl, daemon);
     ctrl.state = { kind: "ready", daemon };
@@ -343,23 +307,20 @@ async function launchDaemon(
 
 /**
  * Ensures a live `ready` daemon for `binaryPath`, serializing through every
- * `stopping` or mismatched `starting` transition so two Hex daemons never run
- * concurrently.
+ * `stopping`, mismatched, or aborted `starting` transition so two Hex daemons
+ * never run concurrently.
  */
 async function ensureDaemon(
   ctrl: ControllerInternal,
   binaryPath: string,
   callerSignal?: AbortSignal,
-): Promise<ActiveDaemon> {
+): Promise<DaemonHandle> {
   while (true) {
     assertNotAborted(ctrl.disposeSignal, callerSignal);
     const current = ctrl.state;
     if (current.kind === "ready") {
-      if (
-        current.daemon.binaryPath === binaryPath &&
-        !current.daemon.lifetime.signal.aborted
-      ) {
-        return current.daemon;
+      if (current.daemon.binaryPath === binaryPath) {
+        return current.daemon.handle;
       }
       await raceWithSignals(
         stopDaemon(ctrl, current.daemon),
@@ -373,12 +334,16 @@ async function ensureDaemon(
       continue;
     }
     if (current.kind === "starting") {
-      if (current.binaryPath === binaryPath) {
-        return raceWithSignals(
+      if (
+        current.binaryPath === binaryPath &&
+        !current.controller.signal.aborted
+      ) {
+        const daemon = await raceWithSignals(
           current.promise,
           ctrl.disposeSignal,
           callerSignal,
         );
+        return daemon.handle;
       }
       current.controller.abort();
       await raceWithSignals(
@@ -395,30 +360,34 @@ async function ensureDaemon(
       launchDaemon(ctrl, binaryPath, controller),
     );
     ctrl.state = { kind: "starting", binaryPath, controller, promise };
-    return raceWithSignals(promise, ctrl.disposeSignal, callerSignal);
+    const daemon = await raceWithSignals(
+      promise,
+      ctrl.disposeSignal,
+      callerSignal,
+    );
+    return daemon.handle;
   }
 }
 
 /**
- * Stops any starting, ready, or stopping daemon and loops until `ctrl.state`
- * settles at `idle`.
+ * Stops whichever daemon is currently `starting`, `ready`, or `stopping` in a
+ * single pass so `restart()` cannot inadvertently kill a newer request's fresh
+ * daemon while `dispose()` still settles cleanly to `idle`.
  */
-async function stopAllDaemons(ctrl: ControllerInternal): Promise<void> {
-  while (ctrl.state.kind !== "idle") {
-    const current = ctrl.state;
-    if (current.kind === "starting") {
-      current.controller.abort();
-      await current.promise.catch(() => undefined);
-    } else if (current.kind === "ready") {
-      await stopDaemon(ctrl, current.daemon);
-    } else {
-      await current.promise;
-    }
+async function stopCurrentDaemon(ctrl: ControllerInternal): Promise<void> {
+  const current = ctrl.state;
+  if (current.kind === "starting") {
+    current.controller.abort();
+    await current.promise.catch(() => undefined);
+  } else if (current.kind === "ready") {
+    await stopDaemon(ctrl, current.daemon);
+  } else if (current.kind === "stopping") {
+    await current.promise;
   }
 }
 
 /**
- * Creates a single-process embedded Hex daemon controller.
+ * Creates a single-process embedded Hex daemon lifecycle controller.
  */
 export function createHexDaemonController(options: HexDaemonControllerOptions) {
   const ctrl: ControllerInternal = {
@@ -431,8 +400,7 @@ export function createHexDaemonController(options: HexDaemonControllerOptions) {
   return {
     ensure: (binaryPath: string, callerSignal?: AbortSignal) =>
       ensureDaemon(ctrl, binaryPath, callerSignal),
-    stop: (target: ActiveDaemon) => stopDaemon(ctrl, target),
-    stopAll: () => stopAllDaemons(ctrl),
+    stopCurrent: () => stopCurrentDaemon(ctrl),
     currentPid: (): number | null =>
       ctrl.state.kind === "ready" ? ctrl.state.daemon.endpoint.pid : null,
   };

@@ -1,10 +1,10 @@
 /**
- * BB server entry point for the Hex Voice plugin.
+ * BB server-plugin entrypoint for Hex Voice.
  *
- * Registers the `hex` voice AI service, exposes `bb hex-voice` operational CLI
- * commands, warms the embedded Hex daemon through a post-commit background
- * service so reload generations never overlap, and cancels superseded setting
- * reconciliations cleanly on updates or disposal.
+ * Registers the local-only `hex` voice AI service backed by Anomaly's embedded
+ * Hex daemon (`hex service --embedded`), exposes `bb hex-voice` operational
+ * commands, prewarms the active Metal model inside a reload-safe BB background
+ * service, and coordinates latest-wins settings reconciliation with disposal.
  */
 
 import type { BbPluginApi, PluginAiServiceStatus } from "@get-bb/plugin-sdk";
@@ -15,7 +15,7 @@ import {
   PLUGIN_ID,
   PREWARM_SERVICE_NAME,
 } from "./src/constants.ts";
-import { HexVoiceError, isAbortError, toErrorMessage } from "./src/errors.ts";
+import { isAbortError, toErrorMessage } from "./src/errors.ts";
 import {
   createHexServiceManager,
   type HexServiceManager,
@@ -28,8 +28,9 @@ import {
 } from "./src/settings.ts";
 
 /**
- * Warms the configured Hex speech model in the background while ignoring
- * expected aborts caused by superseded settings updates or plugin disposal.
+ * Warms the active verified Hex model best-effort without throwing during
+ * startup or settings reconciliation, logging unexpected runtime crashes while
+ * keeping intentional disposal or supersession aborts silent.
  */
 async function runPrewarmBestEffort(
   bb: BbPluginApi,
@@ -44,14 +45,68 @@ async function runPrewarmBestEffort(
     }
     await service.prewarm(config, signal);
   } catch (error) {
-    const isExpectedStop =
-      signal.aborted ||
-      isAbortError(error, signal) ||
-      (error instanceof HexVoiceError && error.code === "service_exited");
-    if (!isExpectedStop) {
+    if (!isAbortError(error, signal)) {
       bb.log.warn(`Background Hex prewarm skipped: ${toErrorMessage(error)}`);
     }
   }
+}
+
+/**
+ * Subscribes to plugin settings edits, cancelling any obsolete startup prewarm
+ * or earlier reconcile and restarting/prewarming when runtime config changes.
+ */
+function registerSettingsReconciler(args: {
+  readonly bb: BbPluginApi;
+  readonly service: HexServiceManager;
+  readonly settings: HexVoiceSettingsHandle;
+  readonly disposeSignal: AbortSignal;
+  readonly beginReconcile: () => AbortSignal;
+  readonly cancelReconcile: () => void;
+}): void {
+  args.settings.onChange((rawNext, rawPrev) => {
+    if (args.disposeSignal.aborted) {
+      return;
+    }
+    const next = normalizeSettings(rawNext);
+    const prev = normalizeSettings(rawPrev);
+    const binaryChanged = next.hexBinaryPath !== prev.hexBinaryPath;
+    const prewarmNeeded =
+      next.prewarmOnStart &&
+      (binaryChanged ||
+        next.model !== prev.model ||
+        next.language !== prev.language ||
+        !prev.prewarmOnStart);
+
+    if (!binaryChanged && !prewarmNeeded) {
+      if (!next.prewarmOnStart) {
+        args.cancelReconcile();
+      }
+      return;
+    }
+
+    const signal = args.beginReconcile();
+    void (async () => {
+      try {
+        if (binaryChanged) {
+          await args.service.restart();
+        }
+        if (prewarmNeeded && !signal.aborted) {
+          await runPrewarmBestEffort(
+            args.bb,
+            args.service,
+            args.settings,
+            signal,
+          );
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          args.bb.log.warn(
+            `Hex settings reconcile failed: ${toErrorMessage(error)}`,
+          );
+        }
+      }
+    })();
+  });
 }
 
 /**
@@ -68,6 +123,17 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const service = createHexServiceManager({ logger: bb.log });
   const disposeController = new AbortController();
   let reconcileController: AbortController | null = null;
+
+  const beginReconcile = (extraSignal?: AbortSignal): AbortSignal => {
+    reconcileController?.abort();
+    const current = new AbortController();
+    reconcileController = current;
+    const signals: AbortSignal[] = [disposeController.signal, current.signal];
+    if (extraSignal) {
+      signals.push(extraSignal);
+    }
+    return AbortSignal.any(signals);
+  };
 
   bb.experimental_aiServices.register({
     id: AI_SERVICE_ID,
@@ -94,50 +160,18 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   // wait until the previous generation's daemon has been disposed.
   bb.background.service(PREWARM_SERVICE_NAME, {
     async start(serviceSignal) {
-      const signal = AbortSignal.any([disposeController.signal, serviceSignal]);
+      const signal = beginReconcile(serviceSignal);
       await runPrewarmBestEffort(bb, service, settings, signal);
     },
   });
 
-  settings.onChange((rawNext, rawPrev) => {
-    if (disposeController.signal.aborted) {
-      return;
-    }
-    const next = normalizeSettings(rawNext);
-    const prev = normalizeSettings(rawPrev);
-    const binaryChanged = next.hexBinaryPath !== prev.hexBinaryPath;
-    const prewarmNeeded =
-      next.prewarmOnStart &&
-      (binaryChanged ||
-        next.model !== prev.model ||
-        next.language !== prev.language ||
-        !prev.prewarmOnStart);
-
-    if (!binaryChanged && !prewarmNeeded) {
-      return;
-    }
-
-    reconcileController?.abort();
-    const current = new AbortController();
-    reconcileController = current;
-    const signal = AbortSignal.any([disposeController.signal, current.signal]);
-
-    void (async () => {
-      try {
-        if (binaryChanged) {
-          await service.restart();
-        }
-        if (prewarmNeeded && !signal.aborted) {
-          await runPrewarmBestEffort(bb, service, settings, signal);
-        }
-      } catch (error) {
-        if (!signal.aborted) {
-          bb.log.warn(
-            `Hex settings reconcile failed: ${toErrorMessage(error)}`,
-          );
-        }
-      }
-    })();
+  registerSettingsReconciler({
+    bb,
+    service,
+    settings,
+    disposeSignal: disposeController.signal,
+    beginReconcile,
+    cancelReconcile: () => reconcileController?.abort(),
   });
 
   bb.onDispose(async () => {

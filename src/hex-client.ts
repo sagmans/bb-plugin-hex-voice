@@ -1,14 +1,21 @@
 /**
- * Complete, child-process-free HTTP client for Hex's embedded local API (v2).
+ * Direct, proxy-immune loopback HTTP client for Hex's embedded local API (v2).
  *
- * Keeps a single operation deadline alive across both HTTP headers and bounded
- * body / incremental SSE stream consumption, refuses HTTP redirects so local
- * audio can never leave loopback, and classifies timeouts, caller aborts, and
- * daemon exits cleanly in one place.
+ * Uses `node:http` with `agent: false` targeting `127.0.0.1:<port>` directly so
+ * `HTTP_PROXY` / `NODE_USE_ENV_PROXY=1` can never exfiltrate bearer tokens or
+ * speech audio off-host. Keeps one operation deadline alive across headers and
+ * bounded body or incremental SSE streaming, rejects redirects, and classifies
+ * timeouts, caller aborts, and daemon exits cleanly in one place.
  */
 
 import {
+  type IncomingMessage,
+  type OutgoingHttpHeaders,
+  request,
+} from "node:http";
+import {
   HEX_HEALTH_TIMEOUT_MS,
+  HEX_LOOPBACK_HOST,
   HEX_MODELS_TIMEOUT_MS,
   HEX_PREPARE_TIMEOUT_MS,
   HEX_TRANSCRIBE_TIMEOUT_MS,
@@ -43,7 +50,13 @@ interface HexRequestInit {
   readonly callerSignal?: AbortSignal;
 }
 
+const HTTP_OK_MIN = 200;
+const HTTP_OK_MAX = 299;
+const HTTP_REDIRECT_MIN = 300;
+const HTTP_REDIRECT_MAX = 399;
 const SSE_BLOCK_SEPARATOR = /\r?\n\r?\n/;
+const SSE_LINE_SEPARATOR = /\r?\n/;
+const SSE_DATA_PREFIX = "data:";
 
 /**
  * Combines daemon lifetime, an operation timeout, and an optional caller abort
@@ -76,60 +89,176 @@ function createOperationDeadline(args: {
 }
 
 /**
- * Reads UTF-8 chunks from a fetch response body under a strict byte ceiling.
- * Relies on `fetch(..., { signal })` to abort the body stream, checks
- * `signal.throwIfAborted()` at boundaries so cancellation is never mistaken for
- * clean EOF, cancels the reader on error, and always releases the lock.
+ * Opens a direct loopback HTTP request without consulting environment HTTP
+ * proxies or keeping idle sockets open after completion.
  */
-async function consumeBoundedStream(
-  body: ReadableStream<Uint8Array>,
+function openLoopbackResponse(
+  endpoint: HexEndpoint,
+  path: string,
+  init: HexRequestInit,
+  signal: AbortSignal,
+): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason ?? new Error("Hex request aborted"));
+      return;
+    }
+    const payload =
+      init.body === undefined ? undefined : Buffer.from(init.body);
+    const headers: OutgoingHttpHeaders = {
+      authorization: `Bearer ${endpoint.token}`,
+    };
+    if (init.contentType) {
+      headers["content-type"] = init.contentType;
+    }
+    if (payload !== undefined) {
+      headers["content-length"] = String(payload.byteLength);
+    }
+
+    const req = request({
+      host: HEX_LOOPBACK_HOST,
+      port: endpoint.port,
+      path,
+      method: init.method ?? "GET",
+      headers,
+      agent: false,
+      signal,
+    });
+    let settled = false;
+
+    const onError = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const onResponse = (response: IncomingMessage): void => {
+      if (settled) {
+        response.destroy();
+        return;
+      }
+      settled = true;
+      req.off("error", onError);
+      // Persistent sink prevents unhandled socket errors between header and body phases.
+      response.on("error", () => {});
+      resolve(response);
+    };
+
+    req.once("error", onError);
+    // Persistent sink prevents post-abort or post-header socket errors from crashing Node.
+    req.on("error", () => {});
+    req.once("response", onResponse);
+    req.end(payload);
+  });
+}
+
+/**
+ * Consumes UTF-8 chunks from a loopback `IncomingMessage` under a strict byte
+ * ceiling and active abort signal, rejecting premature socket closes and
+ * destroying the stream immediately on completion, overflow, or cancellation.
+ */
+function consumeBoundedStream(
+  response: IncomingMessage,
   signal: AbortSignal,
   overflowMessage: string,
   onChunk: (decodedChunk: string, done: boolean) => boolean,
 ): Promise<void> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let totalBytes = 0;
+  return new Promise((resolve, reject) => {
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    let settled = false;
 
-  try {
-    signal.throwIfAborted();
-    while (true) {
-      const chunk = await reader.read();
-      signal.throwIfAborted();
-      if (chunk.done) {
-        onChunk(decoder.decode(), true);
-        break;
+    const settle = (error?: unknown, destroy = false): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      response.off("data", onData);
+      response.off("end", onEnd);
+      response.off("error", onError);
+      response.off("close", onClose);
+      if (error !== undefined || destroy) {
+        response.destroy();
       }
-      totalBytes += chunk.value.byteLength;
+      if (error === undefined) {
+        resolve();
+      } else {
+        reject(error);
+      }
+    };
+    const onAbort = (): void =>
+      settle(signal.reason ?? new Error("Hex response aborted"));
+    const onError = (error: Error): void => settle(error);
+    const onData = (chunk: Buffer | string): void => {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += bytes.byteLength;
       if (totalBytes > MAX_HEX_RESPONSE_BYTES) {
-        throw new HexVoiceError("invalid_response", overflowMessage);
+        settle(new HexVoiceError("invalid_response", overflowMessage));
+        return;
       }
-      if (onChunk(decoder.decode(chunk.value, { stream: true }), false)) {
-        await reader.cancel().catch(() => {});
-        break;
+      try {
+        if (onChunk(decoder.decode(bytes, { stream: true }), false)) {
+          settle(undefined, true);
+        }
+      } catch (error) {
+        settle(error);
       }
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      try {
+        onChunk(decoder.decode(), true);
+        settle();
+      } catch (error) {
+        settle(error);
+      }
+    };
+    const onClose = (): void => {
+      if (settled) return;
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      settle(
+        new HexVoiceError(
+          "request_failed",
+          "Embedded Hex closed the response stream prematurely",
+        ),
+      );
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
     }
-  } catch (error) {
-    await reader.cancel().catch(() => {});
-    throw error;
-  } finally {
-    reader.releaseLock();
-  }
+    if (response.destroyed) {
+      onClose();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    response.on("data", onData);
+    response.once("end", onEnd);
+    response.once("error", onError);
+    response.once("close", onClose);
+  });
 }
 
 /**
  * Streams a full response body under the byte cap and active abort signal.
  */
 async function readBoundedText(
-  response: Response,
+  response: IncomingMessage,
   signal: AbortSignal,
 ): Promise<string> {
-  if (!response.body) {
-    return "";
-  }
   const parts: string[] = [];
   await consumeBoundedStream(
-    response.body,
+    response,
     signal,
     "Hex response exceeded maximum allowed size",
     (text) => {
@@ -160,9 +289,9 @@ function drainSseBlocks(buffer: string): {
     cursor = cursor.slice(match.index + match[0].length);
 
     const payload = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim())
+      .split(SSE_LINE_SEPARATOR)
+      .filter((line) => line.startsWith(SSE_DATA_PREFIX))
+      .map((line) => line.slice(SSE_DATA_PREFIX.length).trim())
       .join("\n");
     if (payload.length > 0 && decodePrepareEvent(payload) === "ok") {
       return { completed: true, remainder: cursor };
@@ -176,19 +305,13 @@ function drainSseBlocks(buffer: string): {
  * immediately without waiting for EOF.
  */
 async function readPrepareSse(
-  response: Response,
+  response: IncomingMessage,
   signal: AbortSignal,
 ): Promise<void> {
-  if (!response.body) {
-    throw new HexVoiceError(
-      "model_unavailable",
-      "Hex model preparation returned an empty response body",
-    );
-  }
   let pending = "";
   let completed = false;
   await consumeBoundedStream(
-    response.body,
+    response,
     signal,
     "Hex model-prepare stream exceeded maximum allowed size",
     (text, done) => {
@@ -254,15 +377,15 @@ function classifyRequestFailure(args: {
 }
 
 /**
- * Executes one authenticated loopback HTTP request with `redirect: "error"`,
- * keeping the deadline alive across both headers and response consumption.
+ * Executes one authenticated direct-loopback HTTP request, rejecting redirects
+ * and keeping the deadline alive across both headers and response consumption.
  */
 async function withHexResponse<T>(
   endpoint: HexEndpoint,
   lifetimeSignal: AbortSignal,
   path: string,
   init: HexRequestInit,
-  consume: (response: Response, signal: AbortSignal) => Promise<T>,
+  consume: (response: IncomingMessage, signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const op = createOperationDeadline({
     lifetimeSignal,
@@ -270,19 +393,22 @@ async function withHexResponse<T>(
     callerSignal: init.callerSignal,
   });
   try {
-    const headers = new Headers();
-    headers.set("authorization", `Bearer ${endpoint.token}`);
-    if (init.contentType) {
-      headers.set("content-type", init.contentType);
+    const response = await openLoopbackResponse(
+      endpoint,
+      path,
+      init,
+      op.signal,
+    );
+    const status = response.statusCode ?? 0;
+    if (status >= HTTP_REDIRECT_MIN && status <= HTTP_REDIRECT_MAX) {
+      response.destroy();
+      throw new HexVoiceError(
+        "request_failed",
+        `Hex attempted an unexpected HTTP redirect (${status})`,
+        { status },
+      );
     }
-    const response = await fetch(`${endpoint.url}${path}`, {
-      method: init.method ?? "GET",
-      headers,
-      body: init.body,
-      redirect: "error",
-      signal: op.signal,
-    });
-    if (!response.ok) {
+    if (status < HTTP_OK_MIN || status > HTTP_OK_MAX) {
       let rawError = "";
       try {
         rawError = await readBoundedText(response, op.signal);
@@ -291,11 +417,11 @@ async function withHexResponse<T>(
           throw readError;
         }
       }
-      const remote = decodeRemoteError(rawError, response.status);
+      const remote = decodeRemoteError(rawError, status);
       throw new HexVoiceError(
         "request_failed",
         `Hex rejected ${path}: ${remote.message}`,
-        { status: response.status, remoteCode: remote.remoteCode },
+        { status, remoteCode: remote.remoteCode },
       );
     }
     return await consume(response, op.signal);
@@ -314,7 +440,8 @@ async function withHexResponse<T>(
 }
 
 /**
- * Builds an authenticated HTTP client bound to one live embedded Hex daemon.
+ * Builds an authenticated loopback HTTP client bound to one live embedded Hex
+ * daemon.
  */
 export function createHexClient(
   endpoint: HexEndpoint,

@@ -35,11 +35,8 @@ const binaryPathSchema = z
 
 const modelSettingSchema = z.string().refine((value) => {
   const trimmed = value.trim();
-  if (trimmed.toLowerCase() === AUTO_SETTING) {
-    return true;
-  }
   return (
-    trimmed !== "." && trimmed !== ".." && HEX_MODEL_ID_PATTERN.test(trimmed)
+    trimmed.toLowerCase() === AUTO_SETTING || HEX_MODEL_ID_PATTERN.test(trimmed)
   );
 }, 'Use "auto" or a valid Hex model id');
 

@@ -38,13 +38,7 @@ const healthSchema = z.object({
   apiVersion: z.literal(HEX_API_VERSION),
 });
 
-const safeModelIdSchema = z
-  .string()
-  .min(1)
-  .refine(
-    (value) =>
-      value !== "." && value !== ".." && HEX_MODEL_ID_PATTERN.test(value),
-  );
+const safeModelIdSchema = z.string().regex(HEX_MODEL_ID_PATTERN);
 
 const modelInfoSchema = z.object({
   id: safeModelIdSchema,
@@ -95,6 +89,7 @@ const prepareEventSchema = z.discriminatedUnion("type", [
 
 export interface HexEndpoint {
   readonly url: string;
+  readonly port: number;
   readonly token: string;
   readonly apiVersion: typeof HEX_API_VERSION;
   readonly pid: number;
@@ -214,6 +209,7 @@ export function decodeReadyHandshake(
 
   return {
     url: parsedUrl.origin,
+    port: portNumber,
     token: data.token,
     apiVersion: HEX_API_VERSION,
     pid: data.pid,

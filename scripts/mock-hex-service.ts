@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -25,7 +25,6 @@ const BEARER_TOKEN = randomBytes(24).toString("hex");
 const SLOW_MARKER_INDEX = process.argv.indexOf("--slow-marker");
 const SLOW_MARKER_PATH =
   SLOW_MARKER_INDEX >= 0 ? (process.argv[SLOW_MARKER_INDEX + 1] ?? null) : null;
-let slowTriggered = false;
 
 /**
  * Buffers an incoming HTTP request body so `/transcriptions` can verify real
@@ -61,8 +60,7 @@ async function handleTranscription(
   const body = await readBody(req);
   const model = parsed.searchParams.get("model") ?? "unknown";
   const language = parsed.searchParams.get("language") ?? "unknown";
-  if (SLOW_MARKER_PATH !== null && !slowTriggered) {
-    slowTriggered = true;
+  if (SLOW_MARKER_PATH !== null && !existsSync(SLOW_MARKER_PATH)) {
     writeFileSync(SLOW_MARKER_PATH, String(process.pid), "utf8");
     await new Promise((resolve) =>
       setTimeout(resolve, SLOW_TRANSCRIBE_DELAY_MS),

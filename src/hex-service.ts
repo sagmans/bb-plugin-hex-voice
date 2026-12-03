@@ -2,20 +2,25 @@
  * Service orchestration layer for Hex Voice.
  *
  * Coordinates binary discovery, off-queue `ffmpeg` transcoding, a FIFO
- * abortable Metal work mutex, daemon crash/timeout recycling, non-lossy status
- * reporting, and fast plugin disposal without directly touching child
- * processes.
+ * abortable Metal work mutex, daemon crash/timeout recycling across both read
+ * and Metal calls, non-lossy status reporting, and fast plugin disposal
+ * without directly touching child processes or daemon credentials.
  */
 
 import { resolveFfmpegBinary, resolveHexBinary } from "./binaries.ts";
-import { HexVoiceError, isAbortError, toErrorMessage } from "./errors.ts";
 import {
-  type ActiveDaemon,
   assertNotAborted,
+  combineSignals,
+  HexVoiceError,
+  isAbortError,
+  raceWithSignals,
+  toErrorMessage,
+} from "./errors.ts";
+import {
   createHexDaemonController,
+  type DaemonHandle,
   type DaemonLogger,
   type HexDaemonController,
-  raceWithSignals,
 } from "./hex-daemon.ts";
 import {
   type HexModelInfo,
@@ -60,6 +65,27 @@ interface ServiceContext {
 }
 
 /**
+ * Registers an in-flight async operation in `active` until it settles so
+ * `dispose()` can await cleanup without swallowing the caller's result or error.
+ */
+async function trackActivity<T>(
+  active: Set<Promise<void>>,
+  work: () => Promise<T>,
+): Promise<T> {
+  const promise = work();
+  const settled = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+  active.add(settled);
+  try {
+    return await promise;
+  } finally {
+    active.delete(settled);
+  }
+}
+
+/**
  * Serializes Metal preparation and inference calls in strict FIFO order.
  * If a queued caller aborts before acquiring the mutex, its own promise rejects
  * immediately while the successor's gate remains chained to the active holder.
@@ -98,18 +124,48 @@ function serializeWork<T>(
 }
 
 /**
- * Loads Hex's `/models` catalog and persisted user preferences in parallel.
+ * Executes a daemon RPC and recycles `daemon` when a timeout or unexpected
+ * exit indicates a wedged process. Metal operations also recycle on caller
+ * abort, while read-only calls avoid killing a live daemon when a caller
+ * cancels a status or catalog check.
+ */
+async function runWithDaemonRecovery<T>(
+  daemon: DaemonHandle,
+  callerSignal: AbortSignal | undefined,
+  options: { readonly recycleOnAbort: boolean },
+  operation: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    const callerAborted = isAbortError(error, callerSignal);
+    const daemonWedged =
+      !callerAborted &&
+      error instanceof HexVoiceError &&
+      (error.code === "timeout" || error.code === "service_exited");
+    if (daemonWedged || (options.recycleOnAbort && callerAborted)) {
+      await daemon.stop();
+    }
+    throw error;
+  }
+}
+
+/**
+ * Loads Hex's `/models` catalog and persisted user preferences in parallel,
+ * recycling a wedged daemon if `/models` times out or crashes.
  */
 async function loadCatalogAndPrefs(
   ctx: ServiceContext,
-  daemon: ActiveDaemon,
+  daemon: DaemonHandle,
   callerSignal?: AbortSignal,
 ): Promise<{
   readonly catalog: readonly HexModelInfo[];
   readonly hexPrefs: HexUserPreferences;
 }> {
   const [catalog, hexPrefs] = await Promise.all([
-    daemon.client.models(callerSignal),
+    runWithDaemonRecovery(daemon, callerSignal, { recycleOnAbort: false }, () =>
+      daemon.client.models(callerSignal),
+    ),
     ctx.readHexPrefs(),
   ]);
   return { catalog, hexPrefs };
@@ -125,7 +181,7 @@ async function resolveDaemonTarget(
   settings: HexVoiceRuntimeSettings,
   callerSignal?: AbortSignal,
 ): Promise<{
-  readonly daemon: ActiveDaemon;
+  readonly daemon: DaemonHandle;
   readonly resolved: ResolvedHexModel;
 }> {
   const daemon = await ctx.daemon.ensure(hexPath, callerSignal);
@@ -141,30 +197,6 @@ async function resolveDaemonTarget(
     catalog,
   });
   return { daemon, resolved };
-}
-
-/**
- * Executes a Metal operation on `daemon`, recycling the process when
- * cancellation, timeout, or unexpected exit could leave native inference wedged.
- */
-async function runWithDaemonRecovery<T>(
-  ctx: ServiceContext,
-  daemon: ActiveDaemon,
-  callerSignal: AbortSignal | undefined,
-  operation: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    const shouldRecycle =
-      isAbortError(error, callerSignal) ||
-      (error instanceof HexVoiceError &&
-        (error.code === "timeout" || error.code === "service_exited"));
-    if (shouldRecycle) {
-      await ctx.daemon.stop(daemon);
-    }
-    throw error;
-  }
 }
 
 /**
@@ -186,7 +218,6 @@ async function readStatusReport(
     ffmpegResult.status === "fulfilled" ? ffmpegResult.value : null;
 
   let hexVersion: string | null = null;
-  let daemonPid = ctx.daemon.currentPid();
   let installedModels: readonly string[] = [];
   let selectedModel: string | null = null;
   let selectedLanguage: string | null = null;
@@ -202,9 +233,13 @@ async function readStatusReport(
   if (hexBinaryPath !== null) {
     try {
       const daemon = await ctx.daemon.ensure(hexBinaryPath, callerSignal);
-      daemonPid = daemon.endpoint.pid;
       const [health, { catalog, hexPrefs }] = await Promise.all([
-        daemon.client.health(callerSignal),
+        runWithDaemonRecovery(
+          daemon,
+          callerSignal,
+          { recycleOnAbort: false },
+          () => daemon.client.health(callerSignal),
+        ),
         loadCatalogAndPrefs(ctx, daemon, callerSignal),
       ]);
       hexVersion = health.version;
@@ -228,7 +263,7 @@ async function readStatusReport(
     hexBinaryPath,
     ffmpegBinaryPath,
     hexVersion,
-    daemonPid,
+    daemonPid: ctx.daemon.currentPid(),
     selectedModel,
     selectedLanguage,
     installedModels,
@@ -284,12 +319,16 @@ function runPrewarm(
       callerSignal,
     );
     const startedAt = Date.now();
-    await runWithDaemonRecovery(ctx, daemon, callerSignal, () =>
-      daemon.client.prepareModel(
-        resolved.model.id,
-        resolved.language,
-        callerSignal,
-      ),
+    await runWithDaemonRecovery(
+      daemon,
+      callerSignal,
+      { recycleOnAbort: true },
+      () =>
+        daemon.client.prepareModel(
+          resolved.model.id,
+          resolved.language,
+          callerSignal,
+        ),
     );
     ctx.logger.info(
       `Prewarmed Hex model=${resolved.model.id} language=${resolved.language} elapsedMs=${Date.now() - startedAt}`,
@@ -311,33 +350,23 @@ async function runTranscription(
 ): Promise<string> {
   const startedAt = Date.now();
   assertNotAborted(ctx.disposeController.signal, callerSignal);
-  const transcodeSignal = callerSignal
-    ? AbortSignal.any([ctx.disposeController.signal, callerSignal])
-    : ctx.disposeController.signal;
+  const transcodeSignal = combineSignals(
+    ctx.disposeController.signal,
+    callerSignal,
+  );
 
   const [hexPath, ffmpegPath] = await Promise.all([
     resolveHexBinary(settings.hexBinaryPath),
     resolveFfmpegBinary(settings.ffmpegBinaryPath),
   ]);
 
-  const transcodePromise = transcodeToWav(audio, {
-    ffmpegPath,
-    signal: transcodeSignal,
+  const { wav, input } = await trackActivity(ctx.activeTranscodes, () =>
+    transcodeToWav(audio, { ffmpegPath, signal: transcodeSignal }),
+  ).catch((error) => {
+    // Re-normalize plugin disposal aborts to `"service_exited"` consistently across all phases.
+    assertNotAborted(ctx.disposeController.signal, callerSignal);
+    throw error;
   });
-  const tracked = transcodePromise.then(
-    () => undefined,
-    () => undefined,
-  );
-  ctx.activeTranscodes.add(tracked);
-  let wav: ArrayBuffer;
-  let input: { readonly extension: string; readonly bytes: number };
-  try {
-    const result = await transcodePromise;
-    wav = result.wav;
-    input = result.input;
-  } finally {
-    ctx.activeTranscodes.delete(tracked);
-  }
 
   return serializeWork(ctx, callerSignal, async () => {
     const { daemon, resolved } = await resolveDaemonTarget(
@@ -346,13 +375,17 @@ async function runTranscription(
       settings,
       callerSignal,
     );
-    const decoded = await runWithDaemonRecovery(ctx, daemon, callerSignal, () =>
-      daemon.client.transcribe(
-        wav,
-        resolved.model.id,
-        resolved.language,
-        callerSignal,
-      ),
+    const decoded = await runWithDaemonRecovery(
+      daemon,
+      callerSignal,
+      { recycleOnAbort: true },
+      () =>
+        daemon.client.transcribe(
+          wav,
+          resolved.model.id,
+          resolved.language,
+          callerSignal,
+        ),
     );
     ctx.logger.info(
       `Transcribed clip format=${input.extension} inputBytes=${input.bytes} wavBytes=${wav.byteLength} model=${resolved.model.id} audioMs=${Math.round(decoded.durationMs)} elapsedMs=${Date.now() - startedAt}`,
@@ -396,13 +429,12 @@ export function createHexServiceManager(deps: HexServiceDeps) {
       settings: HexVoiceRuntimeSettings,
       callerSignal?: AbortSignal,
     ) => runTranscription(ctx, audio, settings, callerSignal),
-    restart: () => ctx.daemon.stopAll(),
+    restart: () => ctx.daemon.stopCurrent(),
     dispose: async (): Promise<void> => {
       disposeController.abort();
-      // Stop daemons first so any active HTTP/SSE calls abort immediately instead of stalling workQueue.
-      await ctx.daemon.stopAll();
+      // Stop the daemon first so in-flight HTTP/SSE calls abort promptly instead of stalling workQueue.
+      await ctx.daemon.stopCurrent();
       await Promise.allSettled([ctx.workQueue, ...ctx.activeTranscodes]);
-      await ctx.daemon.stopAll();
     },
   };
 }

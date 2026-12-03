@@ -21,9 +21,7 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import {
   ALLOWED_AUDIO_EXTENSIONS,
-  ANSI_ESCAPE_PATTERN,
   AUDIO_EXTENSION_BY_MIME,
-  CONTROL_CHAR_PATTERN,
   FFMPEG_CHANNELS,
   FFMPEG_CODEC,
   FFMPEG_FORMAT_WHITELIST,
@@ -43,6 +41,13 @@ import {
 } from "./constants.ts";
 import { HexVoiceError, isAbortError } from "./errors.ts";
 import { stopChildProcess } from "./process-stop.ts";
+
+// Global regexes stay private to `.replace()` sanitization here and are never passed to `.test()`.
+const CONTROL_CHAR_STRIP_PATTERN = /[\p{Cc}]/gu;
+const ANSI_ESCAPE_PATTERN = new RegExp(
+  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
+  "g",
+);
 
 export interface ValidatedAudioInput {
   readonly extension: string;
@@ -137,7 +142,7 @@ function sanitizeFfmpegError(
     .split(tempDir)
     .join("<temp>")
     .replace(ANSI_ESCAPE_PATTERN, "")
-    .replace(CONTROL_CHAR_PATTERN, " ")
+    .replace(CONTROL_CHAR_STRIP_PATTERN, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, MAX_FFMPEG_ERROR_CHARS);
@@ -284,6 +289,16 @@ function buildFfmpegArgs(inputPath: string, outputPath: string): string[] {
 }
 
 /**
+ * Fails immediately with `"cancelled"` when the caller or disposal signal has
+ * already aborted before or between async transcode steps.
+ */
+function assertTranscodeActive(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
+  }
+}
+
+/**
  * Transcodes a validated browser or mobile audio clip into a seekable 16 kHz
  * mono 16-bit PCM WAV `ArrayBuffer` ready for Hex's `/transcriptions` endpoint.
  */
@@ -294,9 +309,7 @@ export async function transcodeToWav(
   readonly wav: ArrayBuffer;
   readonly input: ValidatedAudioInput;
 }> {
-  if (options.signal?.aborted) {
-    throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
-  }
+  assertTranscodeActive(options.signal);
   const input = validateAudioInput(audio);
   const tempDir = await mkdtemp(join(tmpdir(), TEMP_DIR_PREFIX));
   let child: ChildProcess | null = null;
@@ -306,13 +319,12 @@ export async function transcodeToWav(
     const inputPath = join(tempDir, `clip.${input.extension}`);
     const outputPath = join(tempDir, "output.wav");
     const rawBytes = new Uint8Array(await audio.arrayBuffer());
-    if (options.signal?.aborted) {
-      throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
-    }
-    await writeFile(inputPath, rawBytes, { mode: TEMP_FILE_MODE });
-    if (options.signal?.aborted) {
-      throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
-    }
+    assertTranscodeActive(options.signal);
+    await writeFile(inputPath, rawBytes, {
+      mode: TEMP_FILE_MODE,
+      signal: options.signal,
+    });
+    assertTranscodeActive(options.signal);
 
     child = spawn(options.ffmpegPath, buildFfmpegArgs(inputPath, outputPath), {
       stdio: ["ignore", "ignore", "pipe"],
@@ -334,7 +346,7 @@ export async function transcodeToWav(
         "Transcoded WAV exceeded maximum allowed size",
       );
     }
-    const buf = await readFile(outputPath);
+    const buf = await readFile(outputPath, { signal: options.signal });
     assertValidWavBuffer(buf);
     return { wav: toStandaloneArrayBuffer(buf), input };
   } catch (cause) {

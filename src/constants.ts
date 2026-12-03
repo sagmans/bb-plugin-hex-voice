@@ -100,9 +100,6 @@ export const ALLOWED_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
 
 export const HEX_MODEL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const HEX_LANGUAGE_PATTERN = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?$/;
-export const CONTROL_CHAR_PATTERN = /[\p{Cc}]/gu;
+// Must stay non-global because callers use `.test()` across modules.
+export const CONTROL_CHAR_PATTERN = /[\p{Cc}]/u;
 export const WHITESPACE_OR_CONTROL_PATTERN = /[\s\p{Cc}]/u;
-export const ANSI_ESCAPE_PATTERN = new RegExp(
-  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
-  "g",
-);
