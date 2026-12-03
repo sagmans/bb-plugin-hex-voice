@@ -1,0 +1,63 @@
+{
+  "name": "bb-plugin-hex-voice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local on-device voice transcription for bb on Mac and iOS using the embedded Hex service.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sagmans/bb-plugin-hex-voice.git"
+  },
+  "homepage": "https://github.com/sagmans/bb-plugin-hex-voice#readme",
+  "bugs": {
+    "url": "https://github.com/sagmans/bb-plugin-hex-voice/issues"
+  },
+  "keywords": [
+    "bb",
+    "bb-plugin",
+    "hex",
+    "voice",
+    "dictation",
+    "transcription",
+    "offline"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.18",
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Hex Voice",
+    "description": "Local on-device voice transcription for bb on Mac and iOS through the embedded Hex daemon.",
+    "branding": {
+      "icon": "Mic"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check . --error-on-warnings",
+    "format": "biome format --write .",
+    "duplicates": "jscpd src scripts server.ts --threshold 0 --reporters console",
+    "smoke": "node scripts/smoke.ts",
+    "build": "bb plugin build .",
+    "check": "bash scripts/check"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.8",
+    "@get-bb/plugin-sdk": "0.6.157",
+    "@types/node": "22.19.1",
+    "jscpd": "5.4.2",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
+  }
+}

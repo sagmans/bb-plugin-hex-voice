@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# pre-push: generic DCO, signature and secret checks on every pushed commit,
+# then the repo's .githooks/pre-push.d/* (lint, tests). Git sends the ref
+# lines once on stdin, so they are kept in a file for every check to read.
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib/run-local.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/lib/run-local.sh"
+
+HOOK_STDIN_FILE="$(mktemp "${TMPDIR:-/tmp}/pre-push-refs.XXXXXX")"
+export HOOK_STDIN_FILE
+trap 'rm -f -- "$HOOK_STDIN_FILE"' EXIT
+cat >"$HOOK_STDIN_FILE"
+
+# Resolve the default-branch base and tracking-ref trust once so generic and
+# repo checks share the same commit range without repeating lookups or
+# exporting the push URL (which can carry credentials) into child processes.
+# shellcheck source-path=SCRIPTDIR source=lib/helpers.sh
+. "$HOOK_HELPERS"
+push_destination "$1" "${2:-}"
+HOOK_PUSH_REMOTE="$1"
+HOOK_PUSH_TRACKING_REMOTE="$PUSH_TRACKING_REMOTE"
+HOOK_PUSH_BASE_SHA="$PUSH_BASE_SHA"
+export HOOK_PUSH_REMOTE HOOK_PUSH_TRACKING_REMOTE HOOK_PUSH_BASE_SHA
+
+"$CHECKS_DIR/push.sh" "$1" <"$HOOK_STDIN_FILE"
+run_local pre-push "$@"

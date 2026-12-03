@@ -1,0 +1,6 @@
+// Repository Markdown rules layered on top of the shared hook base.
+{
+  "extends": ".githooks/lib/markdownlint.jsonc",
+  // The bb marketplace renders its own Overview heading above PLUGIN_OVERVIEW.md.
+  "MD041": false
+}

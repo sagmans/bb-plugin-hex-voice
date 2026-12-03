@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# One fail-closed entry point keeps local validation and push validation identical.
+set -euo pipefail
+readonly local_timeout=120
+readonly network_timeout=180
+readonly max_ccn=15
+readonly max_fn_length=100
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+# shellcheck source=.githooks/lib/helpers.sh
+. "$root/.githooks/lib/helpers.sh"
+
+# Covers unstaged diffs and untracked working-tree files while failing closed on gitleaks ERR output.
+scan_worktree_secrets() {
+	local stderr_file
+	stderr_file=$(mktemp "${TMPDIR:-/tmp}/check-secrets.XXXXXX")
+	# shellcheck disable=SC2064
+	trap "rm -f -- '$stderr_file'" RETURN
+	local rc=0
+	gitleaks git --pre-commit --config .githooks/lib/gitleaks.toml --redact --no-banner --log-level warn . 2>"$stderr_file" || rc=$?
+	cat "$stderr_file" >&2
+	if [[ "$rc" -eq 0 ]] && grep -q 'ERR' "$stderr_file"; then
+		echo >&2 "❌ secret scan: gitleaks reported an error on unstaged diff"
+		return 1
+	fi
+	[[ "$rc" -eq 0 ]] || return "$rc"
+	local file
+	while IFS= read -r -d '' file; do
+		[[ -f "$file" ]] || continue
+		gitleaks file --config .githooks/lib/gitleaks.toml --redact --no-banner --log-level warn "$file"
+	done < <(git ls-files -z --others --exclude-standard)
+}
+
+# Only disposable at_sha worktrees need installation; never replace a clone's dependencies.
+if [[ ! -d node_modules ]]; then
+	run_step 'locked dependencies' "$network_timeout" npm ci --ignore-scripts
+fi
+run_step 'secret scan (history)' "$local_timeout" bash .githooks/lib/checks/secrets.sh range HEAD --all
+run_step 'secret scan (staged)' "$local_timeout" bash .githooks/lib/checks/secrets.sh staged
+run_step 'secret scan (worktree)' "$local_timeout" scan_worktree_secrets
+run_step 'format and lint' "$local_timeout" npm run lint
+run_step 'typecheck' "$local_timeout" npm run typecheck
+run_step 'duplication' "$local_timeout" npm run duplicates
+run_step 'complexity' "$local_timeout" lizard -C "$max_ccn" -L "$max_fn_length" -w src scripts server.ts
+# Only tracked hook checks are scanned by semgrep; untracked local hooks in
+# .githooks/<hook>.d/ stay out of repository checks.
+hook_list=$(mktemp "${TMPDIR:-/tmp}/hex-voice-hooks.XXXXXX")
+trap '[[ -n "${hook_list:-}" && "${hook_list##*/}" == hex-voice-hooks.* ]] && rm -f -- "$hook_list"' EXIT
+git ls-files -z -- '.githooks/*.d/*' >"$hook_list"
+hooks=()
+while IFS= read -r -d '' file; do
+	[[ -n "$file" ]] && hooks+=("$file")
+done <"$hook_list"
+[[ ${#hooks[@]} -gt 0 ]] || {
+	printf 'No tracked hook checks found.\n' >&2
+	exit 1
+}
+run_step 'static analysis' "$local_timeout" env SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 semgrep scan --config .githooks/lib/semgrep --metrics=off --disable-version-check --severity ERROR --error --quiet --emacs src scripts server.ts "${hooks[@]}"
+run_step 'dependency audit (npm)' "$network_timeout" npm audit
+run_step 'dependency audit (osv)' "$network_timeout" osv-scanner scan source --no-call-analysis=all -L package-lock.json
+run_step 'build' "$local_timeout" npm run build
+run_step 'shell lint and format' "$local_timeout" bash scripts/lint-sh
+run_step 'markdown' "$local_timeout" markdownlint-cli2 README.md PLUGIN_OVERVIEW.md AGENTS.md SECURITY.md skills/hex-voice/SKILL.md
+# Exercises offline fixtures, real ffmpeg transcoding, failure budgets, and live Hex transcription.
+run_step 'voice smoke' "$local_timeout" npm run smoke
+printf 'All project checks passed.\n'
