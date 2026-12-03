@@ -19,9 +19,9 @@ live in [`SECURITY.md`](SECURITY.md).
 | `src/hex-settings.ts` | Bounded read-only loader for Hex's `settings.json` transcription defaults (nullable-safe) |
 | `src/process-stop.ts` | Bounded graceful child teardown (`stdin.end` → `SIGTERM` → `SIGKILL`), fast-pathing failed spawns |
 | `src/hex-protocol.ts` | Pure synchronous Zod decoders for ready handshakes, loopback origins (`1..65535`), `/health`, `/models`, SSE events, `/transcriptions`, and model/language resolution |
-| `src/hex-client.ts` | Child-process-free authenticated loopback HTTP client (`redirect: "error"`, end-to-end deadlines across headers, JSON bodies, and incremental SSE streams) |
-| `src/hex-daemon.ts` | Single-process four-state daemon controller (`idle \| starting \| ready \| stopping`) preventing overlapping Metal daemons and cross-caller abort poisoning |
-| `src/hex-service.ts` | Child-process-free orchestration: off-queue `ffmpeg` transcoding, FIFO abortable Metal mutex, timeout/cancel/exit recycling, non-lossy status, fast disposal |
+| `src/hex-client.ts` | Direct non-proxied `node:http` loopback client (`127.0.0.1:<port>`, `agent: false`, explicit 3xx rejection, end-to-end deadlines across headers, JSON bodies, and incremental SSE streams) |
+| `src/hex-daemon.ts` | Single-process four-state daemon controller (`idle \| starting \| ready \| stopping`) preventing overlapping Metal daemons and encapsulating automatic timeout/cancel/exit recovery |
+| `src/hex-service.ts` | Child-process-free orchestration: off-queue `ffmpeg` transcoding, FIFO abortable Metal mutex, non-lossy status, fast disposal |
 | `src/transcode.ts` | Input audio validation, `0o700` temp-file staging for seekable iOS MP4s, protocol/format-whitelisted `ffmpeg` WAV transcoding, awaited teardown before cleanup |
 | `src/settings.ts` | Owned settings types, `bb.settings.define` descriptors, and non-transforming Zod `experimental_schema` validation |
 | `src/cli.ts` | `bb hex-voice` CLI commands (`status`, `models`, `prewarm`) |

@@ -2,23 +2,21 @@
  * Service orchestration layer for Hex Voice.
  *
  * Coordinates binary discovery, off-queue `ffmpeg` transcoding, a FIFO
- * abortable Metal work mutex, daemon crash/timeout recycling across both read
- * and Metal calls, non-lossy status reporting, and fast plugin disposal
- * without directly touching child processes or daemon credentials.
+ * abortable Metal work mutex, non-lossy status reporting, and fast plugin
+ * disposal while delegating daemon lifecycle and failure recycling to
+ * `src/hex-daemon.ts`.
  */
 
 import { resolveFfmpegBinary, resolveHexBinary } from "./binaries.ts";
 import {
   assertNotAborted,
   combineSignals,
-  HexVoiceError,
-  isAbortError,
   raceWithSignals,
   toErrorMessage,
 } from "./errors.ts";
+import type { HexClient } from "./hex-client.ts";
 import {
   createHexDaemonController,
-  type DaemonHandle,
   type DaemonLogger,
   type HexDaemonController,
 } from "./hex-daemon.ts";
@@ -124,48 +122,18 @@ function serializeWork<T>(
 }
 
 /**
- * Executes a daemon RPC and recycles `daemon` when a timeout or unexpected
- * exit indicates a wedged process. Metal operations also recycle on caller
- * abort, while read-only calls avoid killing a live daemon when a caller
- * cancels a status or catalog check.
- */
-async function runWithDaemonRecovery<T>(
-  daemon: DaemonHandle,
-  callerSignal: AbortSignal | undefined,
-  options: { readonly recycleOnAbort: boolean },
-  operation: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    const callerAborted = isAbortError(error, callerSignal);
-    const daemonWedged =
-      !callerAborted &&
-      error instanceof HexVoiceError &&
-      (error.code === "timeout" || error.code === "service_exited");
-    if (daemonWedged || (options.recycleOnAbort && callerAborted)) {
-      await daemon.stop();
-    }
-    throw error;
-  }
-}
-
-/**
- * Loads Hex's `/models` catalog and persisted user preferences in parallel,
- * recycling a wedged daemon if `/models` times out or crashes.
+ * Loads Hex's `/models` catalog and persisted user preferences in parallel.
  */
 async function loadCatalogAndPrefs(
   ctx: ServiceContext,
-  daemon: DaemonHandle,
+  client: HexClient,
   callerSignal?: AbortSignal,
 ): Promise<{
   readonly catalog: readonly HexModelInfo[];
   readonly hexPrefs: HexUserPreferences;
 }> {
   const [catalog, hexPrefs] = await Promise.all([
-    runWithDaemonRecovery(daemon, callerSignal, { recycleOnAbort: false }, () =>
-      daemon.client.models(callerSignal),
-    ),
+    client.models(callerSignal),
     ctx.readHexPrefs(),
   ]);
   return { catalog, hexPrefs };
@@ -181,13 +149,13 @@ async function resolveDaemonTarget(
   settings: HexVoiceRuntimeSettings,
   callerSignal?: AbortSignal,
 ): Promise<{
-  readonly daemon: DaemonHandle;
+  readonly client: HexClient;
   readonly resolved: ResolvedHexModel;
 }> {
-  const daemon = await ctx.daemon.ensure(hexPath, callerSignal);
+  const client = await ctx.daemon.ensure(hexPath, callerSignal);
   const { catalog, hexPrefs } = await loadCatalogAndPrefs(
     ctx,
-    daemon,
+    client,
     callerSignal,
   );
   const resolved = resolveTargetModel({
@@ -196,7 +164,7 @@ async function resolveDaemonTarget(
     hexPrefs,
     catalog,
   });
-  return { daemon, resolved };
+  return { client, resolved };
 }
 
 /**
@@ -232,15 +200,10 @@ async function readStatusReport(
 
   if (hexBinaryPath !== null) {
     try {
-      const daemon = await ctx.daemon.ensure(hexBinaryPath, callerSignal);
+      const client = await ctx.daemon.ensure(hexBinaryPath, callerSignal);
       const [health, { catalog, hexPrefs }] = await Promise.all([
-        runWithDaemonRecovery(
-          daemon,
-          callerSignal,
-          { recycleOnAbort: false },
-          () => daemon.client.health(callerSignal),
-        ),
-        loadCatalogAndPrefs(ctx, daemon, callerSignal),
+        client.health(callerSignal),
+        loadCatalogAndPrefs(ctx, client, callerSignal),
       ]);
       hexVersion = health.version;
       installedModels = catalog.filter(isReadyHexModel).map((m) => m.id);
@@ -282,10 +245,10 @@ async function listDaemonModels(
   readonly selected: ResolvedHexModel | null;
 }> {
   const hexPath = await resolveHexBinary(settings.hexBinaryPath);
-  const daemon = await ctx.daemon.ensure(hexPath, callerSignal);
+  const client = await ctx.daemon.ensure(hexPath, callerSignal);
   const { catalog, hexPrefs } = await loadCatalogAndPrefs(
     ctx,
-    daemon,
+    client,
     callerSignal,
   );
   let selected: ResolvedHexModel | null = null;
@@ -312,23 +275,17 @@ function runPrewarm(
 ): Promise<ResolvedHexModel> {
   return serializeWork(ctx, callerSignal, async () => {
     const hexPath = await resolveHexBinary(settings.hexBinaryPath);
-    const { daemon, resolved } = await resolveDaemonTarget(
+    const { client, resolved } = await resolveDaemonTarget(
       ctx,
       hexPath,
       settings,
       callerSignal,
     );
     const startedAt = Date.now();
-    await runWithDaemonRecovery(
-      daemon,
+    await client.prepareModel(
+      resolved.model.id,
+      resolved.language,
       callerSignal,
-      { recycleOnAbort: true },
-      () =>
-        daemon.client.prepareModel(
-          resolved.model.id,
-          resolved.language,
-          callerSignal,
-        ),
     );
     ctx.logger.info(
       `Prewarmed Hex model=${resolved.model.id} language=${resolved.language} elapsedMs=${Date.now() - startedAt}`,
@@ -363,29 +320,23 @@ async function runTranscription(
   const { wav, input } = await trackActivity(ctx.activeTranscodes, () =>
     transcodeToWav(audio, { ffmpegPath, signal: transcodeSignal }),
   ).catch((error) => {
-    // Re-normalize plugin disposal aborts to `"service_exited"` consistently across all phases.
-    assertNotAborted(ctx.disposeController.signal, callerSignal);
+    // Convert disposal aborts to `"service_exited"` while preserving caller-abort details.
+    assertNotAborted(ctx.disposeController.signal);
     throw error;
   });
 
   return serializeWork(ctx, callerSignal, async () => {
-    const { daemon, resolved } = await resolveDaemonTarget(
+    const { client, resolved } = await resolveDaemonTarget(
       ctx,
       hexPath,
       settings,
       callerSignal,
     );
-    const decoded = await runWithDaemonRecovery(
-      daemon,
+    const decoded = await client.transcribe(
+      wav,
+      resolved.model.id,
+      resolved.language,
       callerSignal,
-      { recycleOnAbort: true },
-      () =>
-        daemon.client.transcribe(
-          wav,
-          resolved.model.id,
-          resolved.language,
-          callerSignal,
-        ),
     );
     ctx.logger.info(
       `Transcribed clip format=${input.extension} inputBytes=${input.bytes} wavBytes=${wav.byteLength} model=${resolved.model.id} audioMs=${Math.round(decoded.durationMs)} elapsedMs=${Date.now() - startedAt}`,

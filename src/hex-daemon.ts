@@ -3,8 +3,9 @@
  *
  * Enforces an explicit four-state machine (`idle | starting | ready | stopping`)
  * so at most one Hex child process ever exists or holds Metal weights at once.
- * Encapsulates child processes, abort controllers, and bearer tokens inside
- * this module, exposing only a narrow `DaemonHandle` to callers.
+ * Encapsulates child processes, abort controllers, bearer tokens, and automatic
+ * wedged-daemon recycling inside this module, exposing only a self-recovering
+ * `HexClient` to callers.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -13,7 +14,13 @@ import {
   HEX_STARTUP_TIMEOUT_MS,
   MAX_HEX_HANDSHAKE_LINE_BYTES,
 } from "./constants.ts";
-import { assertNotAborted, HexVoiceError, raceWithSignals } from "./errors.ts";
+import {
+  assertNotAborted,
+  combineSignals,
+  HexVoiceError,
+  isAbortError,
+  raceWithSignals,
+} from "./errors.ts";
 import { createHexClient, type HexClient } from "./hex-client.ts";
 import { decodeReadyHandshake, type HexEndpoint } from "./hex-protocol.ts";
 import { stopChildProcess } from "./process-stop.ts";
@@ -24,18 +31,12 @@ export interface DaemonLogger {
   error(message: string): void;
 }
 
-export interface DaemonHandle {
-  readonly pid: number;
-  readonly client: HexClient;
-  readonly stop: () => Promise<void>;
-}
-
 interface ManagedDaemon {
   readonly binaryPath: string;
   readonly child: ChildProcess;
   readonly endpoint: HexEndpoint;
   readonly lifetime: AbortController;
-  readonly handle: DaemonHandle;
+  readonly client: HexClient;
 }
 
 type DaemonState =
@@ -64,6 +65,51 @@ interface ControllerInternal {
   readonly logger: DaemonLogger;
   readonly disposeSignal: AbortSignal;
   readonly hexArgs: readonly string[];
+}
+
+/**
+ * Wraps a raw `HexClient` so every RPC automatically recycles the owning daemon
+ * on timeout or unexpected exit, while Metal operations (`prepareModel`,
+ * `transcribe`) also recycle on caller cancellation to avoid wedged GPU state.
+ */
+function createRecoveringClient(
+  raw: HexClient,
+  stopOwner: () => Promise<void>,
+): HexClient {
+  const withRecovery = async <T>(
+    callerSignal: AbortSignal | undefined,
+    recycleOnAbort: boolean,
+    operation: () => Promise<T>,
+  ): Promise<T> => {
+    try {
+      return await operation();
+    } catch (error) {
+      const callerAborted = isAbortError(error, callerSignal);
+      const daemonWedged =
+        !callerAborted &&
+        error instanceof HexVoiceError &&
+        (error.code === "timeout" || error.code === "service_exited");
+      if (daemonWedged || (recycleOnAbort && callerAborted)) {
+        await stopOwner();
+      }
+      throw error;
+    }
+  };
+
+  return {
+    health: (callerSignal) =>
+      withRecovery(callerSignal, false, () => raw.health(callerSignal)),
+    models: (callerSignal) =>
+      withRecovery(callerSignal, false, () => raw.models(callerSignal)),
+    prepareModel: (modelId, language, callerSignal) =>
+      withRecovery(callerSignal, true, () =>
+        raw.prepareModel(modelId, language, callerSignal),
+      ),
+    transcribe: (wav, modelId, language, callerSignal) =>
+      withRecovery(callerSignal, true, () =>
+        raw.transcribe(wav, modelId, language, callerSignal),
+      ),
+  };
 }
 
 /**
@@ -225,10 +271,10 @@ async function launchDaemon(
   binaryPath: string,
   startController: AbortController,
 ): Promise<ManagedDaemon> {
-  const startSignal = AbortSignal.any([
+  const startSignal = combineSignals(
     ctrl.disposeSignal,
     startController.signal,
-  ]);
+  );
   let child: ChildProcess | null = null;
 
   try {
@@ -275,17 +321,13 @@ async function launchDaemon(
 
     child.stdout?.resume();
     const lifetime = new AbortController();
-    const client = createHexClient(endpoint, lifetime.signal);
+    const rawClient = createHexClient(endpoint, lifetime.signal);
     const daemon: ManagedDaemon = {
       binaryPath,
       child,
       endpoint,
       lifetime,
-      handle: {
-        pid: endpoint.pid,
-        client,
-        stop: () => stopDaemon(ctrl, daemon),
-      },
+      client: createRecoveringClient(rawClient, () => stopDaemon(ctrl, daemon)),
     };
     attachExitHandler(ctrl, daemon);
     ctrl.state = { kind: "ready", daemon };
@@ -314,13 +356,13 @@ async function ensureDaemon(
   ctrl: ControllerInternal,
   binaryPath: string,
   callerSignal?: AbortSignal,
-): Promise<DaemonHandle> {
+): Promise<HexClient> {
   while (true) {
     assertNotAborted(ctrl.disposeSignal, callerSignal);
     const current = ctrl.state;
     if (current.kind === "ready") {
       if (current.daemon.binaryPath === binaryPath) {
-        return current.daemon.handle;
+        return current.daemon.client;
       }
       await raceWithSignals(
         stopDaemon(ctrl, current.daemon),
@@ -343,7 +385,7 @@ async function ensureDaemon(
           ctrl.disposeSignal,
           callerSignal,
         );
-        return daemon.handle;
+        return daemon.client;
       }
       current.controller.abort();
       await raceWithSignals(
@@ -365,7 +407,7 @@ async function ensureDaemon(
       ctrl.disposeSignal,
       callerSignal,
     );
-    return daemon.handle;
+    return daemon.client;
   }
 }
 

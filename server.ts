@@ -15,7 +15,7 @@ import {
   PLUGIN_ID,
   PREWARM_SERVICE_NAME,
 } from "./src/constants.ts";
-import { isAbortError, toErrorMessage } from "./src/errors.ts";
+import { combineSignals, isAbortError, toErrorMessage } from "./src/errors.ts";
 import {
   createHexServiceManager,
   type HexServiceManager,
@@ -128,11 +128,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     reconcileController?.abort();
     const current = new AbortController();
     reconcileController = current;
-    const signals: AbortSignal[] = [disposeController.signal, current.signal];
-    if (extraSignal) {
-      signals.push(extraSignal);
-    }
-    return AbortSignal.any(signals);
+    return combineSignals(
+      disposeController.signal,
+      combineSignals(current.signal, extraSignal),
+    );
   };
 
   bb.experimental_aiServices.register({

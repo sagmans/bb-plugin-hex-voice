@@ -88,7 +88,6 @@ const prepareEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export interface HexEndpoint {
-  readonly url: string;
   readonly port: number;
   readonly token: string;
   readonly apiVersion: typeof HEX_API_VERSION;
@@ -208,7 +207,6 @@ export function decodeReadyHandshake(
   }
 
   return {
-    url: parsedUrl.origin,
     port: portNumber,
     token: data.token,
     apiVersion: HEX_API_VERSION,

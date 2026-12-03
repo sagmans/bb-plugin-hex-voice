@@ -152,101 +152,52 @@ function openLoopbackResponse(
 }
 
 /**
- * Consumes UTF-8 chunks from a loopback `IncomingMessage` under a strict byte
- * ceiling and active abort signal, rejecting premature socket closes and
- * destroying the stream immediately on completion, overflow, or cancellation.
+ * Consumes UTF-8 chunks from a loopback `IncomingMessage` via async iteration
+ * under a strict byte ceiling and active abort signal, preserving backpressure
+ * and prior socket errors while rejecting premature closes and destroying the
+ * stream on completion, overflow, or cancellation.
  */
-function consumeBoundedStream(
+async function consumeBoundedStream(
   response: IncomingMessage,
   signal: AbortSignal,
   overflowMessage: string,
   onChunk: (decodedChunk: string, done: boolean) => boolean,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const decoder = new TextDecoder();
-    let totalBytes = 0;
-    let settled = false;
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  const onAbort = (): void => {
+    response.destroy();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
 
-    const settle = (error?: unknown, destroy = false): void => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      response.off("data", onData);
-      response.off("end", onEnd);
-      response.off("error", onError);
-      response.off("close", onClose);
-      if (error !== undefined || destroy) {
-        response.destroy();
-      }
-      if (error === undefined) {
-        resolve();
-      } else {
-        reject(error);
-      }
-    };
-    const onAbort = (): void =>
-      settle(signal.reason ?? new Error("Hex response aborted"));
-    const onError = (error: Error): void => settle(error);
-    const onData = (chunk: Buffer | string): void => {
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
+  try {
+    signal.throwIfAborted();
+    if (response.errored) {
+      throw response.errored;
+    }
+    for await (const chunk of response) {
+      signal.throwIfAborted();
       const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       totalBytes += bytes.byteLength;
       if (totalBytes > MAX_HEX_RESPONSE_BYTES) {
-        settle(new HexVoiceError("invalid_response", overflowMessage));
+        throw new HexVoiceError("invalid_response", overflowMessage);
+      }
+      if (onChunk(decoder.decode(bytes, { stream: true }), false)) {
         return;
       }
-      try {
-        if (onChunk(decoder.decode(bytes, { stream: true }), false)) {
-          settle(undefined, true);
-        }
-      } catch (error) {
-        settle(error);
-      }
-    };
-    const onEnd = (): void => {
-      if (settled) return;
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      try {
-        onChunk(decoder.decode(), true);
-        settle();
-      } catch (error) {
-        settle(error);
-      }
-    };
-    const onClose = (): void => {
-      if (settled) return;
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      settle(
-        new HexVoiceError(
-          "request_failed",
-          "Embedded Hex closed the response stream prematurely",
-        ),
+    }
+    signal.throwIfAborted();
+    if (!response.complete) {
+      throw new HexVoiceError(
+        "request_failed",
+        "Embedded Hex closed the response stream prematurely",
       );
-    };
-
-    if (signal.aborted) {
-      onAbort();
-      return;
     }
-    if (response.destroyed) {
-      onClose();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    response.on("data", onData);
-    response.once("end", onEnd);
-    response.once("error", onError);
-    response.once("close", onClose);
-  });
+    onChunk(decoder.decode(), true);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    response.destroy();
+  }
 }
 
 /**

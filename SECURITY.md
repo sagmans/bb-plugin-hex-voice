@@ -30,8 +30,10 @@ Vulnerability Reporting:
   are rejected unless `apiVersion === "2"`, `pid` matches the spawned child PID,
   the token has no whitespace or control characters, and the URL is a plain
   `http://127.0.0.1:<1..65535>` origin with no credentials, query, or path.
-  Loopback requests always set `redirect: "error"` so audio cannot be redirected
-  off localhost.
+  Loopback requests use direct non-proxied `node:http` connections to
+  `127.0.0.1:<port>` (`agent: false`, immune to `HTTP_PROXY` and
+  `NODE_USE_ENV_PROXY`) and explicitly reject 3xx redirects so bearer tokens and
+  audio cannot leave localhost.
 - **Demuxer-restricted, bounded transcoding:** Incoming clips are allowlisted by
   MIME type (with extension fallback only on empty/`application/octet-stream`
   MIME) and capped at `25 MiB`; `ffmpeg` runs with `-protocol_whitelist file`

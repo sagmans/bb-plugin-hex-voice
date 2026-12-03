@@ -9,13 +9,15 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   isValidExecutableOverridePath,
@@ -24,7 +26,6 @@ import {
 } from "../src/binaries.ts";
 import { DEFAULT_HEX_CANDIDATES } from "../src/constants.ts";
 import { HexVoiceError } from "../src/errors.ts";
-import { createHexClient } from "../src/hex-client.ts";
 import {
   decodeModelsResponse,
   decodeReadyHandshake,
@@ -45,7 +46,10 @@ import {
 import { transcodeToWav, validateAudioInput } from "../src/transcode.ts";
 import { SAMPLE_HEX_MODELS } from "./smoke-fixtures.ts";
 
+const execFileAsync = promisify(execFile);
 const MOCK_SERVER_SCRIPT = resolve("scripts/mock-hex-service.ts");
+const HEX_CLIENT_MODULE_URL = pathToFileURL(resolve("src/hex-client.ts")).href;
+const HEX_ERRORS_MODULE_URL = pathToFileURL(resolve("src/errors.ts")).href;
 const LIVE_HEX_PATH = DEFAULT_HEX_CANDIDATES[0];
 const LIVE_PHRASE = "Testing Hex voice input on Mac and iOS.";
 const MARKER_POLL_MS = 25;
@@ -120,7 +124,7 @@ async function checkProtocolAndSettings(): Promise<void> {
     }),
     42,
   );
-  assert.equal(valid.url, "http://127.0.0.1:45555");
+  assert.equal(valid.port, 45555);
 
   for (const badPayload of [
     { url: "http://example.com:45555", token: "tok", pid: 42 },
@@ -255,8 +259,10 @@ async function checkPrefsAndAudioBoundaries(): Promise<void> {
 }
 
 /**
- * Verifies direct loopback HTTP ignores `HTTP_PROXY` even when
- * `NODE_USE_ENV_PROXY=1` and refuses 3xx HTTP redirects.
+ * Spawns a fresh Node child process with `--use-env-proxy` and unreachable
+ * `HTTP_PROXY`/`http_proxy` (with `NO_PROXY` unset) to prove that `fetch()` is
+ * intercepted by the proxy while `createHexClient` reaches `127.0.0.1` directly
+ * and rejects 3xx HTTP redirects.
  */
 async function checkLoopbackClientIsolation(): Promise<void> {
   const loopbackServer = createServer((req, res) => {
@@ -271,41 +277,42 @@ async function checkLoopbackClientIsolation(): Promise<void> {
   await new Promise<void>((resolveListen) =>
     loopbackServer.listen(0, "127.0.0.1", resolveListen),
   );
-  const savedProxy = process.env.HTTP_PROXY;
-  const savedUseProxy = process.env.NODE_USE_ENV_PROXY;
-  try {
-    const { port } = loopbackServer.address() as AddressInfo;
-    process.env.HTTP_PROXY = "http://127.0.0.1:1";
-    process.env.NODE_USE_ENV_PROXY = "1";
-    const endpoint = decodeReadyHandshake(
-      JSON.stringify({
-        type: "ready",
-        url: `http://127.0.0.1:${port}`,
-        token: "tok",
-        apiVersion: "2",
-        pid: process.pid,
-      }),
-      process.pid,
+
+  const probeSource = `
+    import assert from "node:assert/strict";
+    import { createHexClient } from ${JSON.stringify(HEX_CLIENT_MODULE_URL)};
+    import { HexVoiceError } from ${JSON.stringify(HEX_ERRORS_MODULE_URL)};
+    const port = Number(process.env.PROBE_PORT);
+    await assert.rejects(() => fetch(\`http://127.0.0.1:\${port}/health\`));
+    const client = createHexClient(
+      { port, token: "tok", apiVersion: "2", pid: process.pid },
+      new AbortController().signal,
     );
-    const client = createHexClient(endpoint, new AbortController().signal);
     const health = await client.health();
     assert.equal(health.version, "3.4.0-direct");
     await assert.rejects(
       () => client.models(),
-      (err: unknown) =>
-        err instanceof HexVoiceError && err.code === "request_failed",
+      (err) => err instanceof HexVoiceError && err.code === "request_failed",
+    );
+  `;
+
+  try {
+    const { port } = loopbackServer.address() as AddressInfo;
+    await execFileAsync(
+      process.execPath,
+      ["--use-env-proxy", "--input-type=module", "-e", probeSource],
+      {
+        timeout: MARKER_TIMEOUT_MS,
+        env: {
+          PATH: process.env.PATH ?? "",
+          NODE_USE_ENV_PROXY: "1",
+          HTTP_PROXY: "http://127.0.0.1:1",
+          http_proxy: "http://127.0.0.1:1",
+          PROBE_PORT: String(port),
+        },
+      },
     );
   } finally {
-    if (savedProxy === undefined) {
-      delete process.env.HTTP_PROXY;
-    } else {
-      process.env.HTTP_PROXY = savedProxy;
-    }
-    if (savedUseProxy === undefined) {
-      delete process.env.NODE_USE_ENV_PROXY;
-    } else {
-      process.env.NODE_USE_ENV_PROXY = savedUseProxy;
-    }
     await new Promise<void>((resolveClose) =>
       loopbackServer.close(() => resolveClose()),
     );
@@ -364,8 +371,7 @@ async function checkFfmpegTranscoding(
 
 /**
  * Exercises daemon startup, FIFO queue mutual exclusion when a queued waiter
- * aborts, deterministic cancellation PID recycling, and fast `dispose()` while
- * a slow transcription is active.
+ * aborts, and deterministic cancellation PID recycling.
  */
 async function checkSupervisorLifecycle(
   ffmpegPath: string,
