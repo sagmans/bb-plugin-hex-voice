@@ -10,11 +10,11 @@
 import { z } from "zod";
 import {
   AUTO_SETTING,
-  CONTROL_CHAR_PATTERN,
   HEX_API_VERSION,
   HEX_DEFAULT_LANGUAGE,
   HEX_HTTP_PROTOCOL,
   HEX_LOOPBACK_HOST,
+  HEX_MODEL_ID_PATTERN,
   MAX_PORT,
   MIN_PORT,
   WHITESPACE_OR_CONTROL_PATTERN,
@@ -43,11 +43,7 @@ const safeModelIdSchema = z
   .min(1)
   .refine(
     (value) =>
-      value !== "." &&
-      value !== ".." &&
-      !value.includes("/") &&
-      !value.includes("\\") &&
-      !CONTROL_CHAR_PATTERN.test(value),
+      value !== "." && value !== ".." && HEX_MODEL_ID_PATTERN.test(value),
   );
 
 const modelInfoSchema = z.object({
@@ -263,12 +259,20 @@ export function decodeTranscriptionResponse(
 }
 
 /**
- * Extracts a structured Hex error code/message from non-2xx HTTP responses.
+ * Extracts a structured Hex error code/message from raw non-2xx body text.
  */
 export function decodeRemoteError(
-  body: unknown,
+  rawBody: string,
   status: number,
 ): { readonly message: string; readonly remoteCode?: string } {
+  let body: unknown = null;
+  if (rawBody.length > 0) {
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      body = null;
+    }
+  }
   const parsed = errorBodySchema.safeParse(body);
   if (parsed.success && (parsed.data.message || parsed.data.code)) {
     return {
@@ -399,9 +403,11 @@ export function resolveTargetModel(args: {
 }): ResolvedHexModel {
   const readyModels = args.catalog.filter(isReadyHexModel);
   const explicitModel = args.configuredModel.trim();
+  const useAuto =
+    explicitModel.length === 0 || explicitModel.toLowerCase() === AUTO_SETTING;
 
   let selected: HexModelInfo | undefined;
-  if (explicitModel.length > 0 && explicitModel !== AUTO_SETTING) {
+  if (!useAuto) {
     const match = args.catalog.find((entry) => entry.id === explicitModel);
     if (!match) {
       throw new HexVoiceError(

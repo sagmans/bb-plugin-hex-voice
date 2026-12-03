@@ -49,6 +49,18 @@ function normalizeOptionalText(
 }
 
 /**
+ * Validates an environment directory path before trimming so embedded or
+ * trailing control characters are never silently accepted.
+ */
+function readCleanAbsoluteEnvPath(value: string | undefined): string | null {
+  if (typeof value !== "string" || CONTROL_CHAR_PATTERN.test(value)) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 && isAbsolute(trimmed) ? trimmed : null;
+}
+
+/**
  * Computes Hex's platform Application Support directory matching Anomaly's Hex
  * layout (`dirs::data_dir()/hex`) with optional `HEX_APPLICATION_SUPPORT_DIR`.
  */
@@ -57,28 +69,22 @@ export function resolveHexSupportDir(
   platform: NodeJS.Platform = process.platform,
   homeDir = homedir(),
 ): string {
-  const override = env.HEX_APPLICATION_SUPPORT_DIR?.trim();
-  if (
-    override &&
-    isAbsolute(override) &&
-    !CONTROL_CHAR_PATTERN.test(override)
-  ) {
+  const override = readCleanAbsoluteEnvPath(env.HEX_APPLICATION_SUPPORT_DIR);
+  if (override !== null) {
     return override;
   }
   if (platform === "darwin") {
     return join(homeDir, "Library", "Application Support", "hex");
   }
   if (platform === "win32") {
-    const appData = env.APPDATA?.trim();
     const base =
-      appData && isAbsolute(appData)
-        ? appData
-        : join(homeDir, "AppData", "Roaming");
+      readCleanAbsoluteEnvPath(env.APPDATA) ??
+      join(homeDir, "AppData", "Roaming");
     return join(base, "hex");
   }
-  const xdgData = env.XDG_DATA_HOME?.trim();
   const base =
-    xdgData && isAbsolute(xdgData) ? xdgData : join(homeDir, ".local", "share");
+    readCleanAbsoluteEnvPath(env.XDG_DATA_HOME) ??
+    join(homeDir, ".local", "share");
   return join(base, "hex");
 }
 

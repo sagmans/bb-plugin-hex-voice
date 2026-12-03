@@ -40,6 +40,7 @@ export const MAX_HEX_HANDSHAKE_LINE_BYTES = 16 * 1024;
 export const MAX_HEX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MAX_HEX_SETTINGS_BYTES = 512 * 1024;
 export const MAX_STDERR_BYTES = 4 * 1024;
+export const MAX_FFMPEG_ERROR_CHARS = 200;
 export const MAX_SETTING_PATH_LENGTH = 1024;
 
 export const HEX_STARTUP_TIMEOUT_MS = 10_000;
@@ -67,22 +68,22 @@ export const TEMP_FILE_MODE = 0o600;
 
 export const GENERIC_BINARY_MIME = "application/octet-stream";
 
-export const AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
-  "audio/webm": "webm",
-  "video/webm": "webm",
-  "audio/ogg": "ogg",
-  "audio/mp4": "mp4",
-  "audio/m4a": "m4a",
-  "audio/x-m4a": "m4a",
-  "audio/aac": "aac",
-  "audio/mpeg": "mp3",
-  "audio/mp3": "mp3",
-  "audio/wav": "wav",
-  "audio/x-wav": "wav",
-  "audio/wave": "wav",
-  "audio/flac": "flac",
-  "audio/x-flac": "flac",
-};
+export const AUDIO_EXTENSION_BY_MIME: ReadonlyMap<string, string> = new Map([
+  ["audio/webm", "webm"],
+  ["video/webm", "webm"],
+  ["audio/ogg", "ogg"],
+  ["audio/mp4", "mp4"],
+  ["audio/m4a", "m4a"],
+  ["audio/x-m4a", "m4a"],
+  ["audio/aac", "aac"],
+  ["audio/mpeg", "mp3"],
+  ["audio/mp3", "mp3"],
+  ["audio/wav", "wav"],
+  ["audio/x-wav", "wav"],
+  ["audio/wave", "wav"],
+  ["audio/flac", "flac"],
+  ["audio/x-flac", "flac"],
+]);
 
 export const ALLOWED_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
   "webm",
@@ -97,7 +98,11 @@ export const ALLOWED_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
   "flac",
 ]);
 
-export const HEX_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const HEX_MODEL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const HEX_LANGUAGE_PATTERN = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?$/;
-export const CONTROL_CHAR_PATTERN = /[\p{Cc}]/u;
+export const CONTROL_CHAR_PATTERN = /[\p{Cc}]/gu;
 export const WHITESPACE_OR_CONTROL_PATTERN = /[\s\p{Cc}]/u;
+export const ANSI_ESCAPE_PATTERN = new RegExp(
+  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
+  "g",
+);

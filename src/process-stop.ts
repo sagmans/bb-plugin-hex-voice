@@ -15,15 +15,23 @@ export interface StopChildOptions {
 }
 
 /**
+ * Returns true when a child process failed to obtain a PID or has already
+ * exited by status code or signal.
+ */
+function hasExited(child: ChildProcess): boolean {
+  return (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  );
+}
+
+/**
  * Resolves once a child terminates or fails to spawn, or after the bounded
  * deadline elapses, detaching listeners on every path.
  */
 function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (
-    child.pid === undefined ||
-    child.exitCode !== null ||
-    child.signalCode !== null
-  ) {
+  if (hasExited(child)) {
     return Promise.resolve(true);
   }
   return new Promise((resolve) => {
@@ -64,11 +72,7 @@ export async function stopChildProcess(
   child: ChildProcess,
   options: StopChildOptions = {},
 ): Promise<void> {
-  if (
-    child.pid === undefined ||
-    child.exitCode !== null ||
-    child.signalCode !== null
-  ) {
+  if (hasExited(child)) {
     return;
   }
   const graceMs = options.graceMs ?? HEX_SHUTDOWN_GRACE_MS;

@@ -4,8 +4,8 @@
  * Stages both the input clip and WAV output inside an owner-only per-request
  * temporary directory so non-fragmented iOS `audio/mp4` clips seek cleanly and
  * `ffmpeg` writes exact RIFF/data lengths for Hex's WAV parser. Restricts
- * `ffmpeg` to local file protocol and audio container demuxers only, and awaits
- * child exit before removing the temp directory.
+ * `ffmpeg` to local file protocol and audio container demuxers only, attaches a
+ * persistent child error sink, and awaits child exit before removing `tempDir`.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -21,7 +21,9 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import {
   ALLOWED_AUDIO_EXTENSIONS,
+  ANSI_ESCAPE_PATTERN,
   AUDIO_EXTENSION_BY_MIME,
+  CONTROL_CHAR_PATTERN,
   FFMPEG_CHANNELS,
   FFMPEG_CODEC,
   FFMPEG_FORMAT_WHITELIST,
@@ -31,6 +33,7 @@ import {
   FFMPEG_TIMEOUT_MS,
   GENERIC_BINARY_MIME,
   MAX_AUDIO_INPUT_BYTES,
+  MAX_FFMPEG_ERROR_CHARS,
   MAX_STDERR_BYTES,
   MAX_TRANSCODED_WAV_BYTES,
   TEMP_DIR_MODE,
@@ -52,16 +55,10 @@ export interface TranscodeToWavOptions {
   readonly signal?: AbortSignal;
 }
 
-const ANSI_ESCAPE_PATTERN = new RegExp(
-  `${String.fromCharCode(0x1b)}\\[[0-9;?]*[ -/]*[@-~]`,
-  "g",
-);
-const CONTROL_STRIP_PATTERN = /[\p{Cc}]/gu;
-
 /**
  * Validates size and container format at the trust boundary before touching
- * disk or spawning `ffmpeg`. Falls back to the filename extension only when the
- * MIME type is absent or generic (`application/octet-stream`).
+ * disk or spawning `ffmpeg`. Uses `Map.get` (immune to prototype keys) and
+ * falls back to the filename extension only when MIME is absent or generic.
  */
 export function validateAudioInput(audio: File): ValidatedAudioInput {
   if (audio.size <= 0) {
@@ -75,7 +72,7 @@ export function validateAudioInput(audio: File): ValidatedAudioInput {
   }
 
   const normalizedMime = audio.type.split(";")[0]?.trim().toLowerCase() ?? "";
-  const mimeExtension = AUDIO_EXTENSION_BY_MIME[normalizedMime];
+  const mimeExtension = AUDIO_EXTENSION_BY_MIME.get(normalizedMime);
   if (mimeExtension !== undefined) {
     return {
       extension: mimeExtension,
@@ -128,8 +125,8 @@ function assertValidWavBuffer(wav: Uint8Array): void {
 }
 
 /**
- * Strips temporary directory paths, ANSI escapes, and C0/DEL control characters
- * from `ffmpeg` stderr so caller-facing errors stay safe and concise.
+ * Strips temporary directory paths, ANSI escapes, and control characters from
+ * `ffmpeg` stderr so caller-facing errors stay safe and concise.
  */
 function sanitizeFfmpegError(
   stderrChunks: readonly Buffer[],
@@ -140,10 +137,10 @@ function sanitizeFfmpegError(
     .split(tempDir)
     .join("<temp>")
     .replace(ANSI_ESCAPE_PATTERN, "")
-    .replace(CONTROL_STRIP_PATTERN, " ")
+    .replace(CONTROL_CHAR_PATTERN, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 200);
+    .slice(0, MAX_FFMPEG_ERROR_CHARS);
 }
 
 /**
@@ -236,13 +233,54 @@ function waitForFfmpeg(
 }
 
 /**
- * Copies a `Buffer` into an exact standalone `ArrayBuffer` matching its byte
- * length so `fetch` transmits only the WAV bytes without pooled slab memory.
+ * Returns an exact standalone `ArrayBuffer` for `buffer`, avoiding a copy when
+ * `readFile` already allocated an unpooled exact-length backing buffer.
  */
 function toStandaloneArrayBuffer(buffer: Buffer): ArrayBuffer {
+  if (
+    buffer.buffer instanceof ArrayBuffer &&
+    buffer.byteOffset === 0 &&
+    buffer.byteLength === buffer.buffer.byteLength
+  ) {
+    return buffer.buffer;
+  }
   const copy = new Uint8Array(buffer.byteLength);
   copy.set(buffer);
   return copy.buffer;
+}
+
+/**
+ * Builds the restricted `ffmpeg` argument array allowing only local file I/O
+ * and audio container demuxers while enforcing the WAV output byte cap.
+ */
+function buildFfmpegArgs(inputPath: string, outputPath: string): string[] {
+  return [
+    "-y",
+    "-nostdin",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-protocol_whitelist",
+    FFMPEG_PROTOCOL_WHITELIST,
+    "-format_whitelist",
+    FFMPEG_FORMAT_WHITELIST,
+    "-i",
+    inputPath,
+    "-vn",
+    "-sn",
+    "-dn",
+    "-ar",
+    FFMPEG_SAMPLE_RATE,
+    "-ac",
+    FFMPEG_CHANNELS,
+    "-c:a",
+    FFMPEG_CODEC,
+    "-fs",
+    String(MAX_TRANSCODED_WAV_BYTES),
+    "-f",
+    FFMPEG_OUTPUT_FORMAT,
+    outputPath,
+  ];
 }
 
 /**
@@ -268,42 +306,21 @@ export async function transcodeToWav(
     const inputPath = join(tempDir, `clip.${input.extension}`);
     const outputPath = join(tempDir, "output.wav");
     const rawBytes = new Uint8Array(await audio.arrayBuffer());
+    if (options.signal?.aborted) {
+      throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
+    }
     await writeFile(inputPath, rawBytes, { mode: TEMP_FILE_MODE });
+    if (options.signal?.aborted) {
+      throw new HexVoiceError("cancelled", "Audio transcoding was cancelled");
+    }
 
-    child = spawn(
-      options.ffmpegPath,
-      [
-        "-y",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-protocol_whitelist",
-        FFMPEG_PROTOCOL_WHITELIST,
-        "-format_whitelist",
-        FFMPEG_FORMAT_WHITELIST,
-        "-i",
-        inputPath,
-        "-vn",
-        "-sn",
-        "-dn",
-        "-ar",
-        FFMPEG_SAMPLE_RATE,
-        "-ac",
-        FFMPEG_CHANNELS,
-        "-c:a",
-        FFMPEG_CODEC,
-        "-fs",
-        String(MAX_TRANSCODED_WAV_BYTES),
-        "-f",
-        FFMPEG_OUTPUT_FORMAT,
-        outputPath,
-      ],
-      {
-        stdio: ["ignore", "ignore", "pipe"],
-        shell: false,
-      },
-    );
+    child = spawn(options.ffmpegPath, buildFfmpegArgs(inputPath, outputPath), {
+      stdio: ["ignore", "ignore", "pipe"],
+      shell: false,
+    });
+    // Keep a persistent sink so async spawn failures after abort never crash Node.
+    child.on("error", () => {});
+
     await waitForFfmpeg(child, {
       timeoutMs: FFMPEG_TIMEOUT_MS,
       tempDir,

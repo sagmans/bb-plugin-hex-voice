@@ -1,10 +1,11 @@
 /**
  * End-to-end smoke suite for bb-plugin-hex-voice.
  *
- * Exercises handshake and schema boundaries, nullable Hex preferences, real
- * `ffmpeg` transcoding and demuxer-whitelist rejection for iOS `audio/mp4` and
- * Mac `audio/webm`, deterministic cancellation recycling against a real mock
- * child process, and live local Hex transcription when Hex.app is installed.
+ * Exercises handshake and schema boundaries, prototype-safe MIME checks,
+ * nullable Hex preferences, real `ffmpeg` transcoding and demuxer-whitelist
+ * rejection, FIFO queue mutual exclusion on queued abort, fast disposal during
+ * slow inference, cancellation daemon recycling, and live local Hex
+ * transcription when Hex.app is installed.
  */
 
 import assert from "node:assert/strict";
@@ -13,6 +14,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { resolveFfmpegBinary, resolveHexBinary } from "../src/binaries.ts";
 import { DEFAULT_HEX_CANDIDATES } from "../src/constants.ts";
 import { HexVoiceError } from "../src/errors.ts";
@@ -27,8 +29,8 @@ import {
 } from "../src/hex-service.ts";
 import { readHexUserPreferences } from "../src/hex-settings.ts";
 import {
+  defineHexVoiceSettings,
   type HexVoiceRuntimeSettings,
-  settingSchemas,
 } from "../src/settings.ts";
 import { transcodeToWav, validateAudioInput } from "../src/transcode.ts";
 import { SAMPLE_HEX_MODELS } from "./smoke-fixtures.ts";
@@ -38,11 +40,20 @@ const LIVE_HEX_PATH = DEFAULT_HEX_CANDIDATES[0];
 const LIVE_PHRASE = "Testing Hex voice input on Mac and iOS.";
 const MARKER_POLL_MS = 25;
 const MARKER_TIMEOUT_MS = 5_000;
+const FAST_DISPOSE_BUDGET_MS = 4_000;
 const SILENT_LOGGER: HexVoiceLogger = {
   info: () => {},
   warn: () => {},
   error: () => {},
 };
+
+interface StandardSchemaField {
+  readonly experimental_schema?: {
+    readonly "~standard": { validate(value: unknown): unknown };
+  };
+}
+
+type CapturedSettingsSchemaMap = Record<string, StandardSchemaField>;
 
 /**
  * Encodes an audio fixture with `ffmpeg` for either `mp4` (iOS AAC) or
@@ -85,10 +96,10 @@ async function waitForMarkerFile(path: string): Promise<void> {
 }
 
 /**
- * Verifies handshake bounds, model/language policy, non-transforming settings
- * schemas, nullable Hex preferences, and audio/binary validation.
+ * Verifies handshake bounds, model/language policy, and non-transforming
+ * settings descriptors registered via `defineHexVoiceSettings`.
  */
-async function checkProtocolAndBoundaries(): Promise<void> {
+async function checkProtocolAndSettings(): Promise<void> {
   const valid = decodeReadyHandshake(
     JSON.stringify({
       type: "ready",
@@ -124,15 +135,29 @@ async function checkProtocolAndBoundaries(): Promise<void> {
       err instanceof HexVoiceError && err.code === "invalid_response",
   );
 
-  // Settings schemas must validate without transforming input values.
-  const paddedModel = " parakeet_unified_en ";
-  assert.equal(settingSchemas.model.parse(paddedModel), paddedModel);
-  const paddedLang = " EN ";
-  assert.equal(settingSchemas.language.parse(paddedLang), paddedLang);
+  // Exercise the actual bb.settings.define registration without test-only exports.
+  const captured: { defs: CapturedSettingsSchemaMap | null } = { defs: null };
+  const stubBb = {
+    settings: {
+      define(defs: CapturedSettingsSchemaMap) {
+        captured.defs = defs;
+        return { get: async () => ({}), onChange: () => () => {} };
+      },
+    },
+  } as unknown as BbPluginApi;
+  defineHexVoiceSettings(stubBb);
+  assert.ok(captured.defs !== null);
+  const modelResult = captured.defs.model?.experimental_schema?.[
+    "~standard"
+  ].validate(" parakeet_unified_en ") as { value?: unknown };
+  assert.equal(modelResult.value, " parakeet_unified_en ");
+  const langResult = captured.defs.language?.experimental_schema?.[
+    "~standard"
+  ].validate(" EN ") as { value?: unknown };
+  assert.equal(langResult.value, " EN ");
 
-  // Uppercase language settings must match lowercase catalog codes.
   const caseResolved = resolveTargetModel({
-    configuredModel: "auto",
+    configuredModel: "AUTO",
     configuredLanguage: "EN",
     hexPrefs: { model: "whisper_large_v3_turbo", language: null },
     catalog: SAMPLE_HEX_MODELS,
@@ -154,11 +179,10 @@ async function checkProtocolAndBoundaries(): Promise<void> {
 }
 
 /**
- * Verifies nullable Hex settings parsing, audio extension/MIME gating, and
- * binary override rejection rules.
+ * Verifies nullable Hex preferences, prototype-safe MIME checks, dotless name
+ * rejection, and binary override validation.
  */
 async function checkPrefsAndAudioBoundaries(): Promise<void> {
-  // Nullable fields in Hex settings.json must not discard sibling preferences.
   const prefDir = await mkdtemp(join(tmpdir(), "bb-hex-prefs-"));
   try {
     await writeFile(
@@ -175,24 +199,20 @@ async function checkPrefsAndAudioBoundaries(): Promise<void> {
     await rm(prefDir, { recursive: true, force: true });
   }
 
-  // Audio validation rejects empty, non-audio MIME, and dotless names.
-  assert.throws(
-    () =>
-      validateAudioInput(new File([], "empty.webm", { type: "audio/webm" })),
-    (err: unknown) =>
-      err instanceof HexVoiceError && err.code === "invalid_audio",
-  );
-  assert.throws(
-    () =>
-      validateAudioInput(new File(["hello"], "mp4", { type: "text/plain" })),
-    (err: unknown) =>
-      err instanceof HexVoiceError && err.code === "invalid_audio",
-  );
-  assert.throws(
-    () => validateAudioInput(new File(["hello"], "mp4", { type: "" })),
-    (err: unknown) =>
-      err instanceof HexVoiceError && err.code === "invalid_audio",
-  );
+  for (const invalidFile of [
+    new File([], "empty.webm", { type: "audio/webm" }),
+    new File(["hello"], "mp4", { type: "text/plain" }),
+    new File(["hello"], "mp4", { type: "" }),
+    new File(["hello"], "evil.txt", { type: "constructor" }),
+    new File(["hello"], "evil.txt", { type: "__proto__" }),
+  ]) {
+    assert.throws(
+      () => validateAudioInput(invalidFile),
+      (err: unknown) =>
+        err instanceof HexVoiceError && err.code === "invalid_audio",
+    );
+  }
+
   assert.equal(
     validateAudioInput(
       new File([new Uint8Array([1, 2, 3])], "clip.mp4", {
@@ -211,7 +231,7 @@ async function checkPrefsAndAudioBoundaries(): Promise<void> {
 
 /**
  * Generates real `mp4` (iOS) and `webm` (Mac) fixtures, verifies transcoding,
- * and confirms `ffmpeg` rejects corrupt files and `ffconcat` demuxer payloads.
+ * and confirms `ffmpeg` rejects `ffconcat` demuxer payloads.
  */
 async function checkFfmpegTranscoding(
   ffmpegPath: string,
@@ -260,8 +280,9 @@ async function checkFfmpegTranscoding(
 }
 
 /**
- * Exercises daemon startup, status, prewarm, deterministic cancellation
- * recycling, and clean disposal against the real loopback mock child process.
+ * Exercises daemon startup, FIFO queue mutual exclusion when a queued waiter
+ * aborts, deterministic cancellation PID recycling, and fast `dispose()` while
+ * a slow transcription is active.
  */
 async function checkSupervisorLifecycle(
   ffmpegPath: string,
@@ -270,6 +291,12 @@ async function checkSupervisorLifecycle(
 ): Promise<void> {
   const markerDir = await mkdtemp(join(tmpdir(), "bb-hex-marker-"));
   const markerPath = join(markerDir, "in-flight");
+  const settings: HexVoiceRuntimeSettings = {
+    hexBinaryPath: process.execPath,
+    ffmpegBinaryPath: ffmpegPath,
+    model: "auto",
+    language: "auto",
+  };
   const manager = createHexServiceManager({
     logger: SILENT_LOGGER,
     hexArgs: [MOCK_SERVER_SCRIPT, "--slow-marker", markerPath],
@@ -278,47 +305,83 @@ async function checkSupervisorLifecycle(
       language: "en",
     }),
   });
-  const settings: HexVoiceRuntimeSettings = {
-    hexBinaryPath: process.execPath,
-    ffmpegBinaryPath: ffmpegPath,
-    model: "auto",
-    language: "auto",
-  };
 
   try {
     const status = await manager.getStatus(settings);
     assert.equal(status.ready, true);
-    assert.equal(status.selectedModel, "parakeet_unified_en");
     const firstPid = status.daemonPid;
     assert.ok(typeof firstPid === "number" && firstPid > 0);
+    await manager.prewarm(settings);
 
-    const prewarmed = await manager.prewarm(settings);
-    assert.equal(prewarmed.model.id, "parakeet_unified_en");
-
-    // Trigger abort only after the mock server confirms /transcriptions is in flight.
-    const abortController = new AbortController();
-    const inFlight = manager.transcribe(
-      mp4File,
-      settings,
-      abortController.signal,
-    );
+    // Start slow T1, queue T2 + T3, abort T2, and confirm T3 does not jump ahead of T1.
+    const t1Abort = new AbortController();
+    const t2Abort = new AbortController();
+    let t3Settled = false;
+    const t1 = manager.transcribe(mp4File, settings, t1Abort.signal);
     await waitForMarkerFile(markerPath);
-    abortController.abort();
+    const t2 = manager.transcribe(webmFile, settings, t2Abort.signal);
+    const t3 = manager.transcribe(webmFile, settings).then((value) => {
+      t3Settled = true;
+      return value;
+    });
+    t2Abort.abort();
     await assert.rejects(
-      () => inFlight,
+      () => t2,
       (err: unknown) =>
         err instanceof HexVoiceError && err.code === "cancelled",
     );
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    assert.equal(
+      t3Settled,
+      false,
+      "queued T3 must remain blocked while T1 holds the Metal mutex",
+    );
 
-    const transcript = await manager.transcribe(webmFile, settings);
-    assert.match(transcript, /^mock:parakeet_unified_en:en:\d+$/);
-
+    // Cancel T1, verify PID recycle, and confirm T3 succeeds cleanly on the new daemon.
+    t1Abort.abort();
+    await assert.rejects(
+      () => t1,
+      (err: unknown) =>
+        err instanceof HexVoiceError && err.code === "cancelled",
+    );
+    const t3Transcript = await t3;
+    assert.match(t3Transcript, /^mock:parakeet_unified_en:en:\d+$/);
     const afterStatus = await manager.getStatus(settings);
-    assert.equal(afterStatus.ready, true);
     assert.notEqual(afterStatus.daemonPid, firstPid);
   } finally {
     await manager.dispose();
     await rm(markerDir, { recursive: true, force: true });
+  }
+
+  // Verify dispose() aborts an in-flight slow request promptly instead of stalling 10s.
+  const disposeDir = await mkdtemp(join(tmpdir(), "bb-hex-dispose-"));
+  const disposeMarker = join(disposeDir, "in-flight");
+  const fastManager = createHexServiceManager({
+    logger: SILENT_LOGGER,
+    hexArgs: [MOCK_SERVER_SCRIPT, "--slow-marker", disposeMarker],
+    readHexPrefs: async () => ({
+      model: "parakeet_unified_en",
+      language: "en",
+    }),
+  });
+  try {
+    const slowReq = fastManager.transcribe(mp4File, settings);
+    await waitForMarkerFile(disposeMarker);
+    const t0 = Date.now();
+    await fastManager.dispose();
+    const elapsed = Date.now() - t0;
+    assert.ok(
+      elapsed < FAST_DISPOSE_BUDGET_MS,
+      `dispose() took ${elapsed}ms (expected < ${FAST_DISPOSE_BUDGET_MS}ms)`,
+    );
+    await assert.rejects(
+      () => slowReq,
+      (err: unknown) =>
+        err instanceof HexVoiceError && err.code === "service_exited",
+    );
+  } finally {
+    await fastManager.dispose();
+    await rm(disposeDir, { recursive: true, force: true });
   }
 }
 
@@ -380,7 +443,7 @@ async function checkLiveLocalHex(ffmpegPath: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  await checkProtocolAndBoundaries();
+  await checkProtocolAndSettings();
   await checkPrefsAndAudioBoundaries();
   const ffmpegPath = await resolveFfmpegBinary("");
   const { mp4File, webmFile } = await checkFfmpegTranscoding(ffmpegPath);

@@ -3,8 +3,8 @@
  *
  * Keeps a single operation deadline alive across both HTTP headers and bounded
  * body / incremental SSE stream consumption, refuses HTTP redirects so local
- * audio can never leave loopback, and maps every transport failure into typed
- * `HexVoiceError` values.
+ * audio can never leave loopback, and classifies timeouts, caller aborts, and
+ * daemon exits cleanly in one place.
  */
 
 import {
@@ -43,9 +43,12 @@ interface HexRequestInit {
   readonly callerSignal?: AbortSignal;
 }
 
+const SSE_BLOCK_SEPARATOR = /\r?\n\r?\n/;
+
 /**
  * Combines daemon lifetime, an operation timeout, and an optional caller abort
- * signal so both headers and response streams abort on any termination cause.
+ * signal so headers and response streams abort together on any termination
+ * cause without shadowing path-aware error classification.
  */
 function createOperationDeadline(args: {
   readonly lifetimeSignal: AbortSignal;
@@ -53,15 +56,8 @@ function createOperationDeadline(args: {
   readonly callerSignal?: AbortSignal;
 }): OperationDeadline {
   const timeoutController = new AbortController();
-  let didTimeout = false;
   const timer = setTimeout(() => {
-    didTimeout = true;
-    timeoutController.abort(
-      new HexVoiceError(
-        "timeout",
-        `Hex operation timed out after ${args.timeoutMs}ms`,
-      ),
-    );
+    timeoutController.abort();
   }, args.timeoutMs);
   timer.unref();
 
@@ -74,15 +70,16 @@ function createOperationDeadline(args: {
   }
   return {
     signal: AbortSignal.any(signals),
-    timedOut: () => didTimeout,
+    timedOut: () => timeoutController.signal.aborted,
     cleanup: () => clearTimeout(timer),
   };
 }
 
 /**
- * Reads UTF-8 chunks from a response body under a strict byte ceiling and live
- * abort signal, releasing the stream reader lock on every exit path.
- * Returning `true` from `onChunk` stops reading and cancels the remaining stream.
+ * Reads UTF-8 chunks from a fetch response body under a strict byte ceiling.
+ * Relies on `fetch(..., { signal })` to abort the body stream, checks
+ * `signal.throwIfAborted()` at boundaries so cancellation is never mistaken for
+ * clean EOF, cancels the reader on error, and always releases the lock.
  */
 async function consumeBoundedStream(
   body: ReadableStream<Uint8Array>,
@@ -94,25 +91,17 @@ async function consumeBoundedStream(
   const decoder = new TextDecoder();
   let totalBytes = 0;
 
-  const onAbort = (): void => {
-    void reader.cancel(signal.reason).catch(() => {});
-  };
-  if (signal.aborted) {
-    onAbort();
-  } else {
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-
   try {
+    signal.throwIfAborted();
     while (true) {
       const chunk = await reader.read();
+      signal.throwIfAborted();
       if (chunk.done) {
         onChunk(decoder.decode(), true);
         break;
       }
       totalBytes += chunk.value.byteLength;
       if (totalBytes > MAX_HEX_RESPONSE_BYTES) {
-        await reader.cancel().catch(() => {});
         throw new HexVoiceError("invalid_response", overflowMessage);
       }
       if (onChunk(decoder.decode(chunk.value, { stream: true }), false)) {
@@ -120,8 +109,10 @@ async function consumeBoundedStream(
         break;
       }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
   } finally {
-    signal.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
 }
@@ -153,22 +144,20 @@ async function readBoundedText(
 
 /**
  * Processes complete SSE event blocks from a rolling text buffer, returning
- * true once Hex emits `{"type":"ok"}` along with the remaining partial tail.
+ * immediately once Hex emits `{"type":"ok"}` along with any partial tail.
  */
 function drainSseBlocks(buffer: string): {
   readonly completed: boolean;
   readonly remainder: string;
 } {
   let cursor = buffer;
-  let completed = false;
   while (true) {
-    const boundary = cursor.search(/\r?\n\r?\n/);
-    if (boundary < 0) {
-      break;
+    const match = SSE_BLOCK_SEPARATOR.exec(cursor);
+    if (!match) {
+      return { completed: false, remainder: cursor };
     }
-    const block = cursor.slice(0, boundary);
-    const sepLen = cursor.startsWith("\r\n\r\n", boundary) ? 4 : 2;
-    cursor = cursor.slice(boundary + sepLen);
+    const block = cursor.slice(0, match.index);
+    cursor = cursor.slice(match.index + match[0].length);
 
     const payload = block
       .split(/\r?\n/)
@@ -176,10 +165,9 @@ function drainSseBlocks(buffer: string): {
       .map((line) => line.slice(5).trim())
       .join("\n");
     if (payload.length > 0 && decodePrepareEvent(payload) === "ok") {
-      completed = true;
+      return { completed: true, remainder: cursor };
     }
   }
-  return { completed, remainder: cursor };
 }
 
 /**
@@ -224,8 +212,9 @@ async function readPrepareSse(
 }
 
 /**
- * Maps transport/stream rejections consistently across headers and body reads
- * using the operation's deadline and daemon lifetime state.
+ * Single authoritative mapper for transport and stream failures across headers
+ * and body reads, checking deadline/abort/lifetime signals before passing
+ * through domain protocol errors.
  */
 function classifyRequestFailure(args: {
   readonly cause: unknown;
@@ -235,9 +224,6 @@ function classifyRequestFailure(args: {
   readonly lifetimeSignal: AbortSignal;
   readonly callerSignal?: AbortSignal;
 }): HexVoiceError {
-  if (args.cause instanceof HexVoiceError) {
-    return args.cause;
-  }
   if (args.op.timedOut()) {
     return new HexVoiceError(
       "timeout",
@@ -256,6 +242,9 @@ function classifyRequestFailure(args: {
       "Embedded Hex exited during request",
       { cause: args.cause },
     );
+  }
+  if (args.cause instanceof HexVoiceError) {
+    return args.cause;
   }
   return new HexVoiceError(
     "request_failed",
@@ -294,14 +283,15 @@ async function withHexResponse<T>(
       signal: op.signal,
     });
     if (!response.ok) {
-      const text = await readBoundedText(response, op.signal).catch(() => "");
-      let parsed: unknown = null;
+      let rawError = "";
       try {
-        parsed = text.length > 0 ? JSON.parse(text) : null;
-      } catch {
-        parsed = null;
+        rawError = await readBoundedText(response, op.signal);
+      } catch (readError) {
+        if (op.signal.aborted) {
+          throw readError;
+        }
       }
-      const remote = decodeRemoteError(parsed, response.status);
+      const remote = decodeRemoteError(rawError, response.status);
       throw new HexVoiceError(
         "request_failed",
         `Hex rejected ${path}: ${remote.message}`,

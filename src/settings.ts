@@ -35,12 +35,19 @@ const binaryPathSchema = z
 
 const modelSettingSchema = z.string().refine((value) => {
   const trimmed = value.trim();
-  return trimmed === AUTO_SETTING || HEX_MODEL_ID_PATTERN.test(trimmed);
-}, 'Use "auto" or a valid Hex model id (lowercase letters, digits, "_" or "-")');
+  if (trimmed.toLowerCase() === AUTO_SETTING) {
+    return true;
+  }
+  return (
+    trimmed !== "." && trimmed !== ".." && HEX_MODEL_ID_PATTERN.test(trimmed)
+  );
+}, 'Use "auto" or a valid Hex model id');
 
 const languageSettingSchema = z.string().refine((value) => {
   const trimmed = value.trim();
-  return trimmed === AUTO_SETTING || HEX_LANGUAGE_PATTERN.test(trimmed);
+  return (
+    trimmed.toLowerCase() === AUTO_SETTING || HEX_LANGUAGE_PATTERN.test(trimmed)
+  );
 }, 'Use "auto" or a BCP-47 language code such as "en" or "tr"');
 
 /**
@@ -98,11 +105,19 @@ export type HexVoiceSettingsHandle = ReturnType<typeof defineHexVoiceSettings>;
  * in `onChange` and service calls operate on the exact same representation.
  */
 export function normalizeSettings(raw: HexVoiceSettings): HexVoiceSettings {
+  const model = raw.model.trim();
+  const language = raw.language.trim();
   return {
     hexBinaryPath: raw.hexBinaryPath.trim(),
     ffmpegBinaryPath: raw.ffmpegBinaryPath.trim(),
-    model: raw.model.trim() || AUTO_SETTING,
-    language: raw.language.trim() || AUTO_SETTING,
+    model:
+      model.length === 0 || model.toLowerCase() === AUTO_SETTING
+        ? AUTO_SETTING
+        : model,
+    language:
+      language.length === 0 || language.toLowerCase() === AUTO_SETTING
+        ? AUTO_SETTING
+        : language,
     prewarmOnStart: raw.prewarmOnStart,
   };
 }
@@ -115,12 +130,3 @@ export async function readSettings(
 ): Promise<HexVoiceSettings> {
   return normalizeSettings(await handle.get());
 }
-
-/**
- * Exposes the non-transforming setting schemas for automated smoke checks.
- */
-export const settingSchemas = {
-  binaryPath: binaryPathSchema,
-  model: modelSettingSchema,
-  language: languageSettingSchema,
-} as const;
