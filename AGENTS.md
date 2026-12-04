@@ -1,75 +1,119 @@
 # AGENTS.md
 
-Headless bb plugin that registers local on-device voice transcription through
-Anomaly's embedded Hex daemon (`hex service --embedded`) and `ffmpeg`, powering
-both Mac and iOS composer microphone buttons from the BB server host.
+Operating map for `bb-plugin-hex-voice`, a headless server-only bb plugin that
+transcribes Mac (`audio/webm`) and iOS (`audio/mp4`) voice clips locally through
+Anomaly's embedded Hex daemon (`hex service --embedded`) and `ffmpeg`.
 
-For install and usage, see [`README.md`](README.md). Store copy lives in
-[`PLUGIN_OVERVIEW.md`](PLUGIN_OVERVIEW.md); security boundaries and disclosure
-live in [`SECURITY.md`](SECURITY.md).
+Follow these companion docs when an edit touches their scope:
+
+- Install flows, settings, CLI, or user behavior -> update [`README.md`](README.md),
+  [`skills/hex-voice/SKILL.md`](skills/hex-voice/SKILL.md), and (when
+  capabilities change) [`PLUGIN_OVERVIEW.md`](PLUGIN_OVERVIEW.md).
+- Subprocesses, loopback HTTP/handshakes, MIME/transcode limits, logging, or
+  dependency policy -> verify against [`SECURITY.md`](SECURITY.md) (single
+  source of truth).
+- Commits or hook edits -> follow
+  [`.githooks/GIT_CONVENTION.md`](.githooks/GIT_CONVENTION.md).
+- bb plugin APIs -> run `bb guide plugins` or load bb's `bb-plugin-authoring`
+  skill.
 
 ## Runtime boundary and module map
 
-| Entry / Module | Owns |
+bb loads one server bundle and one skill root from `package.json` -> `bb`
+(`server: "./server.ts"`, `skills: ["skills"]`). There is no `bb.app` or
+`bb.host` entrypoint.
+
+| Path | Owns |
 | --- | --- |
-| `server.ts` | BB plugin factory: settings, `hex` AI service registration, CLI wiring, post-commit `prewarm` background service, disposal |
-| `src/constants.ts` | All IDs, binary probe paths, MIME/extension/demuxer allowlists, byte caps, and timeout budgets |
-| `src/errors.ts` | Typed `HexVoiceError` domain error with preserved cause chains and cancellation classification |
-| `src/binaries.ts` | Fail-closed executable discovery and canonical override path validation for `hex` and `ffmpeg` |
-| `src/hex-settings.ts` | Bounded read-only loader for Hex's `settings.json` transcription defaults (nullable-safe) |
-| `src/process-stop.ts` | Bounded graceful child teardown (`stdin.end` → `SIGTERM` → `SIGKILL`), fast-pathing failed spawns |
-| `src/hex-protocol.ts` | Pure synchronous Zod decoders for ready handshakes, loopback origins (`1..65535`), `/health`, `/models`, SSE events, `/transcriptions`, and model/language resolution |
-| `src/hex-client.ts` | Direct non-proxied `node:http` loopback client (`127.0.0.1:<port>`, `agent: false`, explicit 3xx rejection, end-to-end deadlines across headers, JSON bodies, and incremental SSE streams) |
-| `src/hex-daemon.ts` | Single-process four-state daemon controller (`idle \| starting \| ready \| stopping`) preventing overlapping Metal daemons and encapsulating automatic timeout/cancel/exit recovery |
-| `src/hex-service.ts` | Child-process-free orchestration: off-queue `ffmpeg` transcoding, FIFO abortable Metal mutex, non-lossy status, fast disposal |
-| `src/transcode.ts` | Input audio validation, `0o700` temp-file staging for seekable iOS MP4s, protocol/format-whitelisted `ffmpeg` WAV transcoding, awaited teardown before cleanup |
-| `src/settings.ts` | Owned settings types, `bb.settings.define` descriptors, and non-transforming Zod `experimental_schema` validation |
-| `src/cli.ts` | `bb hex-voice` CLI commands (`status`, `models`, `prewarm`) |
-| `skills/hex-voice/SKILL.md` | Agent reference for CLI commands, settings, and voice setup |
+| `server.ts` | Plugin factory: `hex` AI service, CLI wiring, `prewarm` background service, settings reconciler, disposal |
+| `src/hex-service.ts` | Orchestration: off-queue transcoding, FIFO abortable Metal mutex, non-lossy status, fast disposal |
+| `src/hex-daemon.ts` | Single-process four-state `hex service --embedded` lifecycle and automatic recovery |
+| `src/hex-client.ts`, `src/hex-protocol.ts` | Direct loopback `node:http` client and Zod handshake/API/SSE decoders + verified model selection |
+| `src/transcode.ts` | Input MIME validation, private seekable staging, restricted `ffmpeg` WAV transcoding |
+| `src/binaries.ts`, `src/hex-settings.ts`, `src/process-stop.ts`, `src/errors.ts`, `src/constants.ts` | Binary discovery, Hex `settings.json` lookup, bounded child teardown, typed errors, shared limits |
+| `src/settings.ts`, `src/cli.ts` | `bb.settings.define` schema/normalization and `bb hex-voice` CLI (`status`, `models`, `prewarm`) |
+| `scripts/smoke.ts`, `scripts/mock-hex-service.ts`, `scripts/smoke-fixtures.ts`, `skills/hex-voice/SKILL.md` | Smoke suite (offline, spawned `--use-env-proxy`, `ffmpeg`, mock daemon, conditional live macOS Hex) and bundled bb skill |
 
-Do not hardcode operational literals inline; keep shared limits in
-`src/constants.ts`.
+## Project invariants
 
-## Stable invariants
+- **Frozen IDs and SDK packaging:** `PLUGIN_ID` (`hex-voice`, derived from
+  `package.json` `name`) and `AI_SERVICE_ID` (`hex`) are persisted in users'
+  `bb settings ai-services` and `bb plugin config` (`server.ts` warns rather
+  than throws on mismatch). Centralize shared IDs, limits, and regexes in
+  `src/constants.ts`. Keep `@get-bb/plugin-sdk` in `devDependencies` (bb server
+  bare-import rule) and `zod` in `dependencies`.
+- **Single daemon, FIFO Metal mutex, and crash-safe teardown:** Keep child
+  ownership, bearer tokens, and daemon recovery encapsulated inside
+  `src/hex-daemon.ts` so at most one `hex service --embedded` holds Metal
+  weights; transition `ready -> stopping` before aborting daemon lifetime.
+  Recycle the daemon on RPC timeout/exit and on caller abort during Metal
+  `prepareModel`/`transcribe`. Keep `ffmpeg` outside the Metal queue; aborting
+  a queued waiter must reject immediately while chaining queue release to its
+  predecessor so Metal calls never overlap. `dispose()` must stop the daemon
+  before awaiting the queue to avoid hanging until request timeout. Keep
+  persistent no-op `.on("error", () => {})` sinks on HTTP requests, responses,
+  and spawned children so post-abort errors cannot crash Node.
+- **Reload-safe startup and non-transforming settings:** Start prewarming inside
+  `bb.background.service("prewarm")` (never top-level `plugin()`) so reloads
+  wait for the prior generation's `bb.onDispose`. Supersede earlier settings
+  reconciles latest-wins. Keep `bb.settings.define` `experimental_schema`
+  validators strictly non-transforming (`.refine(...)` only) and normalize once
+  in `normalizeSettings`.
+- **Direct `node:http`, file-backed `ffmpeg`, and safe regexes:** Never replace
+  `node:http` (`host: "127.0.0.1"`, `agent: false`) with `fetch()` — Node's
+  `NODE_USE_ENV_PROXY`/`HTTP_PROXY` can intercept `fetch()`, and direct
+  `node:http` enforces explicit 3xx denial and stream-completion checks. Never
+  pipe audio through `ffmpeg` stdio — iOS `WKWebView` MP4s carry trailing `moov`
+  atoms and Hex rejects unseekable `0xffffffff` WAV headers; stage files
+  privately on disk and await child teardown before removing the temp dir. Keep
+  `AUDIO_EXTENSION_BY_MIME` a `ReadonlyMap` (immune to prototype keys) and keep
+  shared regexes in `src/constants.ts` non-global because callers call `.test()`
+  across modules (global `.replace()` patterns stay private in
+  `src/transcode.ts`).
+- **TypeScript, Node direct execution, and size gates:** `tsconfig.json`
+  enforces `strict: true`, `erasableSyntaxOnly: true`, and
+  `allowImportingTsExtensions: true` so Node `>=22.18` runs `scripts/*.ts`
+  directly without transpilation. Use `as const` objects/unions instead of
+  `enum` or parameter properties, and keep explicit `.ts` extensions on every
+  relative import (`./errors.ts`, never `./errors` or `./errors.js`) or
+  `npm run smoke` fails with `ERR_MODULE_NOT_FOUND`. Keep `jscpd --threshold 0`
+  at zero clones and `lizard -C 15 -L 100` warning-free.
 
-- **Server-only headless bundle:** No `bb.app` or `bb.host` entry is declared.
-  Keeping `@get-bb/plugin-sdk` in `devDependencies` matches BB's bare-import
-  server rule; keep `zod` in `dependencies`.
-- **Loopback-only authenticated daemon:** `decodeReadyHandshake` accepts only
-  `http://127.0.0.1:<port>` with `apiVersion: "2"` and `pid === child.pid`.
-  Bearer tokens, raw audio bytes, and spoken transcripts are never logged.
-- **No surprise downloads:** `resolveTargetModel` selects only models reporting
-  `installed: true && verified: true`.
-- **Seekable iOS MP4 support:** `transcodeToWav` stages the clip in a `0o700`
-  temporary directory with `0o600` permissions before running `ffmpeg` (so
-  trailing-`moov` MP4 clips from iOS `WKWebView` decode cleanly) and removes the
-  directory in `finally`.
-- **Clean cancellation & teardown:** Aborting an in-flight transcription
-  recycles the embedded Hex process so native Metal inference never leaks;
-  `bb.onDispose` aborts startup and stops the active daemon cleanly.
-- **TypeScript & size gates:** `tsconfig.json` enforces `strict: true` and
-  `erasableSyntaxOnly: true` (no `enum` or parameter properties). Keep files
-  concise, `jscpd --threshold 0` at zero clones, and `lizard -C 15 -L 100`
-  warning-free.
-
-## Commands
+## Commands and check targets
 
 | Goal | Command |
 | --- | --- |
 | Install locked dependencies | `npm ci --ignore-scripts` |
 | Enable git hooks (once per clone) | `scripts/setup-hooks` |
-| Full local/push gate | `npm run check` |
-| Format, lint, typecheck, clones | `npm run lint`, `npm run typecheck`, `npm run duplicates` |
+| Full gate (matches `pre-push`) | `npm run check` |
+| Focused checks | `npm run lint`, `npm run typecheck`, `npm run duplicates` |
 | Automated smoke suite | `npm run smoke` |
-| Build, install, reload | `bb plugin build . && bb plugin install --yes . && bb plugin reload hex-voice` |
+| Build, install, reload in bb | `bb plugin build . && bb plugin install --yes . && bb plugin reload hex-voice` |
+| Live operational checks | `bb hex-voice status --json`, `bb hex-voice models --json`, `bb hex-voice prewarm --json` |
 
-## Hooks and delivery
+- **Completion gate:** `npm run check` must exit `0`. It requires `bb`,
+  `ffmpeg`, Node `>=22.18`, `gitleaks`, `semgrep`, `osv-scanner`, `lizard`,
+  `markdownlint-cli2`, `shellcheck`, and `shfmt` on `PATH` (plus network access
+  for `npm audit`/`osv-scanner`, and `actionlint`/`zizmor` if workflows are
+  added). Missing tools fail closed.
+- **Live macOS smoke behavior:** When `/Applications/Hex.app/Contents/MacOS/hex`
+  exists on macOS, `npm run smoke` runs live `say` + Hex transcription and fails
+  closed if no verified model is installed in Hex.
+- **Hardcoded target lists:** New Markdown docs must be added to `scripts/check`
+  (`markdownlint-cli2`, 80-col prose per `.githooks/lib/markdownlint.jsonc`;
+  `.markdownlint.jsonc` disables `MD041` for `PLUGIN_OVERVIEW.md`). New shell
+  scripts under `scripts/` must be added to both `scripts/lint-sh` and
+  `.githooks/pre-commit.d/10-project` (`setup-hooks` is `shellcheck`-only, never
+  `shfmt`).
 
-- `.githooks/` holds shared generic hooks from the `dotf` template. Never edit
-  the template hooks or `.githooks/lib/`; place repo checks in
-  `.githooks/<hook>.d/`, `scripts/check`, and `scripts/lint-sh`.
-- Install `gitleaks`, `shellcheck`, `shfmt`, `lizard`, `semgrep`, `osv-scanner`,
-  and `markdownlint-cli2`. Every check must pass before pushing; never use
-  `--no-verify`.
-- Use Conventional Commits with a WHY-focused body and signed DCO commits
-  (`git commit -s -S`). Development is trunk-based on `main`.
+## Hooks, dependencies, and delivery
+
+- Leave generic template hooks (`.githooks/{pre-commit,pre-push,commit-msg,pre-merge-commit,prepare-commit-msg}`
+  and `.githooks/lib/`) untouched; add repository checks in
+  `.githooks/<hook>.d/NN-name`, `scripts/check`, and `scripts/lint-sh`.
+- Follow `.npmrc` (`save-exact`, `ignore-scripts`, `min-release-age=7`): pin
+  every version, keep `package.json` `overrides` clean under `npm audit` and
+  `osv-scanner`, and bump `@get-bb/plugin-sdk` only after the 7-day release age.
+- Development is trunk-based on `main`. Use signed DCO Conventional Commits with
+  a WHY-focused body (`git commit -s -S`) and signed annotated tags
+  (`git tag -s vX.Y.Z -m "..."`); never bypass hooks with `--no-verify`.
