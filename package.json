@@ -38,6 +38,9 @@
       "skills"
     ]
   },
+  "bbMarketplace": {
+    "category": "utilities"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "biome check . --error-on-warnings",

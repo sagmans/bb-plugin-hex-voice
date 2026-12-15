@@ -29,7 +29,15 @@ zero cloud calls and zero fallback to bb cloud or Codex.
 
 ## Install and activate
 
-Install directly from GitHub with bb and select `hex` as your `voice` service:
+Install a versioned release directly from GitHub with bb and select `hex` as
+your `voice` service:
+
+```sh
+bb plugin install git:https://github.com/sagmans/bb-plugin-hex-voice.git@^0.1.0
+bb settings ai-services set voice hex --plugin hex-voice
+```
+
+To track `main` instead of a SemVer tag range:
 
 ```sh
 bb plugin install https://github.com/sagmans/bb-plugin-hex-voice
