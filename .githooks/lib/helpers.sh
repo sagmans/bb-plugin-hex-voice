@@ -276,7 +276,8 @@ push_base_for_target() {
 	if [ "$rc" -eq 0 ]; then
 		# Heredoc avoids SIGPIPE under pipefail from an early-exiting reader.
 		# Compare against "" so numeric-looking SHAs are not treated as false.
-		sha=$(awk '
+		sha=$(
+			awk '
 			NF == 2 && $2 == "HEAD" && head == "" { head = $1 }
 			NF == 2 && $2 == "refs/heads/main" && main == "" { main = $1 }
 			END {
@@ -415,14 +416,20 @@ at_sha() {
 	local sha tmp rc
 	sha=$1
 	shift
-	git rev-parse --verify -q "$sha^{commit}" >/dev/null || { echo "at_sha: unknown commit $sha" >&2; return 1; }
+	git rev-parse --verify -q "$sha^{commit}" >/dev/null || {
+		echo "at_sha: unknown commit $sha" >&2
+		return 1
+	}
 	if [ "$(git rev-parse HEAD)" = "$(git rev-parse "$sha^{commit}")" ] &&
 		git diff --quiet HEAD -- && [ -z "$(git ls-files --others --exclude-standard)" ]; then
 		"$@"
 		return
 	fi
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/hook-at-sha.XXXXXX") || return 1
-	git worktree add -q --detach "$tmp/wt" "$sha" || { rmdir "$tmp"; return 1; }
+	git worktree add -q --detach "$tmp/wt" "$sha" || {
+		rmdir "$tmp"
+		return 1
+	}
 	rc=0
 	# git's per-repo variables would point the command back at this worktree.
 	(cd "$tmp/wt" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE && "$@") || rc=$?
