@@ -3,14 +3,18 @@
 set -euo pipefail
 # shellcheck source=.githooks/lib/helpers.sh
 . "${HOOK_HELPERS:?run through the repository pre-push hook}"
-pushed_shas <"${HOOK_STDIN_FILE:?missing push ref lines}" >/dev/null
-readonly check_timeout=600
+root=$(git rev-parse --show-toplevel)
 tips=' '
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
-	[[ -n "$local_sha" ]] || continue
+while read -r _local_ref local_sha _remote_ref remote_sha || [ -n "${local_sha:-}" ]; do
+	[[ -n "${local_sha:-}" ]] || continue
+	if ! is_valid_ref_oids "$local_sha" "${remote_sha:-}"; then
+		printf 'pre-push: malformed ref line\n' >&2
+		exit 1
+	fi
 	is_null_oid "$local_sha" && continue
 	tip=$(git rev-parse --verify "${local_sha}^{commit}")
 	case "$tips" in *" $tip "*) continue ;; esac
 	tips+="$tip "
-	run_step "project tip checks" "$check_timeout" at_sha "$tip" bash scripts/check
-done <"$HOOK_STDIN_FILE"
+	# Every step inside scripts/check runs under run_step; call at_sha at top level so timeouts cannot orphan worktrees.
+	at_sha "$tip" bash "$root/scripts/check" </dev/null || exit 1
+done <"${HOOK_STDIN_FILE:?missing push ref lines}"

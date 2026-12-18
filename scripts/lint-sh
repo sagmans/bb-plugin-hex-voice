@@ -6,6 +6,10 @@
 # setup-hooks is a shared template file, so it is linted but keeps its format.
 set -euo pipefail
 
+readonly SIGNAL_STATUS_HUP=129
+readonly SIGNAL_STATUS_INT=130
+readonly SIGNAL_STATUS_TERM=143
+
 for tool in shellcheck shfmt; do
 	command -v "$tool" >/dev/null || {
 		printf 'Missing %s; install it before checking shell scripts.\n' "$tool" >&2
@@ -16,7 +20,17 @@ done
 hooks=()
 if [[ -e .git ]]; then
 	list=$(mktemp "${TMPDIR:-/tmp}/hex-voice-lint-sh.XXXXXX")
-	trap '[[ -n "${list:-}" && "${list##*/}" == hex-voice-lint-sh.* ]] && rm -f -- "$list"' EXIT
+	# Only this script's temporary file list is removed.
+	# shellcheck disable=SC2329  # Invoked via EXIT trap.
+	cleanup() {
+		if [[ -n "${list:-}" && "${list##*/}" == hex-voice-lint-sh.* ]]; then
+			rm -f -- "$list"
+		fi
+	}
+	trap cleanup EXIT
+	trap 'exit "$SIGNAL_STATUS_HUP"' HUP
+	trap 'exit "$SIGNAL_STATUS_INT"' INT
+	trap 'exit "$SIGNAL_STATUS_TERM"' TERM
 	git ls-files -z -- '.githooks/*.d/*' >"$list"
 	while IFS= read -r -d '' file; do
 		[[ -n "$file" ]] && hooks+=("$file")
